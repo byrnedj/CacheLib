@@ -72,10 +72,11 @@ struct ACStats {
   }
 
   constexpr double usageFraction() const noexcept {
-    if (usedSlabs == 0)
+    if (usedSlabs == 0 || allocsPerSlab == 0) {
       return 0.0;
-
-    return activeAllocs / (usedSlabs * allocsPerSlab);
+    }
+    return static_cast<double>(activeAllocs) /
+           static_cast<double>(usedSlabs * allocsPerSlab);
   }
 
   constexpr size_t totalAllocatedSize() const noexcept {
