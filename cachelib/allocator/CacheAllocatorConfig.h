@@ -347,6 +347,21 @@ class CacheAllocatorConfig {
   CacheAllocatorConfig& setBackgroundMoverRebalanceInterval(
       std::chrono::milliseconds interval);
 
+  // When a foreground allocation finds its class full and a background
+  // mover is responsible for the class, wake the mover and retry the
+  // allocation for up to this long before evicting in the foreground.
+  // 0 (default) evicts in the foreground right away.
+  CacheAllocatorConfig& setBackgroundEvictionWait(
+      std::chrono::microseconds wait);
+
+  // Whether to run background movers on the last memory tier of a
+  // multi-tier cache. Off by default: evicting from the last tier is a plain
+  // unlink and the memory is recycled directly into the slot the incoming
+  // item needs, which is cheaper than a mover freeing it and the next tier
+  // re-allocating it and avoids another thread on the container locks.
+  // Has no effect on a single tier cache.
+  CacheAllocatorConfig& setBackgroundMoverSkipLastTier(bool skip);
+
   // This enables an optimization for Pool rebalancing and resizing.
   // The rough idea is to ensure only the least useful items are evicted when
   // we move slab memory around. Come talk to Cache Library team if you think
@@ -645,6 +660,13 @@ class CacheAllocatorConfig {
 
   // interval of the background mover manager; 0 disables it
   std::chrono::milliseconds backgroundMoverRebalanceInterval{0};
+
+  // how long a foreground allocation waits for the background mover to
+  // free memory before evicting itself; 0 = evict right away
+  std::chrono::microseconds backgroundEvictionWait{0};
+
+  // no background movers on the last tier of a multi-tier cache
+  bool backgroundMoverSkipLastTier{true};
 
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.
@@ -1261,6 +1283,20 @@ CacheAllocatorConfig<T>&
 CacheAllocatorConfig<T>::setBackgroundMoverRebalanceInterval(
     std::chrono::milliseconds interval) {
   backgroundMoverRebalanceInterval = interval;
+  return *this;
+}
+
+template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setBackgroundEvictionWait(
+    std::chrono::microseconds wait) {
+  backgroundEvictionWait = wait;
+  return *this;
+}
+
+template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setBackgroundMoverSkipLastTier(
+    bool skip) {
+  backgroundMoverSkipLastTier = skip;
   return *this;
 }
 

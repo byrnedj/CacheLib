@@ -497,6 +497,9 @@ struct GlobalCacheStats {
   // number of writebacks across all the pools in the cache.
   std::vector<uint64_t> numWritebacks;
 
+  // foreground allocations served by waiting for a background mover
+  uint64_t numBackgroundEvictionWaits{0};
+
   // number of hits per tier across all the pools in the cache.
   std::vector<uint64_t> numCacheHits;
 

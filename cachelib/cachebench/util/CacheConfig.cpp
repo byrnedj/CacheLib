@@ -130,6 +130,8 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
   JSONSetVal(configJson, backgroundMoverThreads);
   JSONSetVal(configJson, backgroundMoverThreadsPerTier);
   JSONSetVal(configJson, backgroundMoverRebalanceIntervalMilSec);
+  JSONSetVal(configJson, backgroundEvictionWaitUs);
+  JSONSetVal(configJson, backgroundMoverSkipLastTier);
   JSONSetVal(configJson, backgroundTargetFree);
   JSONSetVal(configJson, backgroundEvictionBatch);
   JSONSetVal(configJson, backgroundPromotionBatch);
@@ -202,7 +204,7 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
   // if you added new fields to the configuration, update the JSONSetVal
   // to make them available for the json configs and increment the size
   // below
-  checkCorrectSize<CacheConfig, 1168>();
+  checkCorrectSize<CacheConfig, 1184>();
 
   if (numPools != poolSizes.size()) {
     throw std::invalid_argument(fmt::format(

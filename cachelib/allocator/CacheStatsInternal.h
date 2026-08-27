@@ -241,6 +241,10 @@ struct Stats {
   std::unique_ptr<PerTierPerPoolClassAtomicCounters> regularItemEvictions{};
   std::unique_ptr<PerTierPerPoolClassAtomicCounters> numWritebacks{};
 
+  // foreground allocations that got memory freed by a background mover
+  // instead of evicting themselves (see backgroundEvictionWait)
+  AtomicCounter numBackgroundEvictionWaits{0};
+
   // Evictions skipped due to filtering
   AtomicCounter evictFiltered{0};
 

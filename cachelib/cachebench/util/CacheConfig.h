@@ -342,6 +342,14 @@ struct CacheConfig : public JSONConfig {
   // allocation classes over the mover threads by bytes evicted; 0 = static
   size_t backgroundMoverRebalanceIntervalMilSec{0};
 
+  // foreground allocations wait this long for the class mover before
+  // evicting themselves; 0 = evict right away
+  size_t backgroundEvictionWaitUs{0};
+
+  // no background movers on the last tier of a multi-tier cache (its
+  // memory is recycled by the movers of the tier above)
+  bool backgroundMoverSkipLastTier{true};
+
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.
   double backgroundTargetFree{0.02};

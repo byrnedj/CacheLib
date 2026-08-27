@@ -764,6 +764,7 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
                                  0 /* promotionBatch */, targetFree);
     // one thread for tier 0, one per allocation class for tier 1
     config.setBackgroundMoverThreadsPerTier({1, 0});
+    config.setBackgroundMoverSkipLastTier(false);
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     auto pool =
         alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
@@ -808,6 +809,7 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     config.enableBackgroundMover(std::chrono::milliseconds{200},
                                  50 /* evictionBatch */,
                                  0 /* promotionBatch */, targetFree);
+    config.setBackgroundMoverSkipLastTier(false);
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     auto pool =
         alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
@@ -855,6 +857,7 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
                                  50 /* evictionBatch */,
                                  0 /* promotionBatch */, targetFree);
     config.setBackgroundMoverThreadsPerTier({threads, threads});
+    config.setBackgroundMoverSkipLastTier(false);
     config.setBackgroundMoverRebalanceInterval(std::chrono::milliseconds{100});
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     auto pool =
@@ -924,6 +927,41 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
       usage = tier0Pool.getApproxUsage(cid).second;
     }
     ASSERT_LE(usage, 1 - targetFree + 0.01);
+  }
+
+  // By default a multi-tier cache runs no movers on the last tier: its
+  // memory is recycled by the movers of the tier above (and the foreground)
+  // evicting directly into the slots they need.
+  void testMultiTiersBackgroundMoverSkipLastTier() {
+    const double targetFree = 0.05;
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    config.enableBackgroundMover(std::chrono::milliseconds{200},
+                                 50 /* evictionBatch */,
+                                 0 /* promotionBatch */, targetFree);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const auto numClasses = alloc->getPool(pool).getStats().classIds.size();
+    // movers for tier 0 only
+    ASSERT_EQ(alloc->getGlobalCacheStats().moverStats.size(), numClasses);
+    for (const auto& assignments : alloc->getBackgroundMoverAssignments()) {
+      for (const auto& a : assignments) {
+        ASSERT_EQ(a.md.tid_, 0);
+      }
+    }
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 100; });
+    // tier 1 is evicted by recycling and stays full, tier 0 gets its free
+    // target from the movers
+    const auto cid = alloc->getPoolByTid(pool, 0).getAllocationClassId(valSize);
+    const auto& tier0Pool = alloc->getPoolByTid(pool, 0);
+    auto usage = tier0Pool.getApproxUsage(cid).second;
+    for (int i = 0; i < 100 && usage > (1 - targetFree); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      usage = tier0Pool.getApproxUsage(cid).second;
+    }
+    ASSERT_LE(usage, 1 - targetFree + 0.01);
+    ASSERT_GT(alloc->getGlobalCacheStats().numWritebacks.at(0), 0);
   }
 
   // A cache that is not on shared memory gets one heap allocator per tier

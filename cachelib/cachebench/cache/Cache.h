@@ -700,6 +700,10 @@ Cache<Allocator>::Cache(const CacheConfig& config,
   }
   allocatorConfig_.setBackgroundMoverRebalanceInterval(
       std::chrono::milliseconds(config_.backgroundMoverRebalanceIntervalMilSec));
+  allocatorConfig_.setBackgroundEvictionWait(
+      std::chrono::microseconds(config_.backgroundEvictionWaitUs));
+  allocatorConfig_.setBackgroundMoverSkipLastTier(
+      config_.backgroundMoverSkipLastTier);
 
   allocatorConfig_.insertToFirstFreeTier = config_.insertToFirstFreeTier;
   allocatorConfig_.evictIfNotAccessed = config_.evictIfNotAccessed;
@@ -1518,6 +1522,7 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
   ret.allocFailures = sumTiers(cacheStats.allocFailures);
 
   ret.backgroundMoverStats = cacheStats.moverStats;
+  ret.numBackgroundEvictionWaits = cacheStats.numBackgroundEvictionWaits;
   ret.backgroundMoverClasses = cache_->getBackgroundMoverClassStats();
 
   ret.numCacheGets = cacheStats.numCacheGets;

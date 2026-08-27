@@ -25,6 +25,7 @@
 #include <folly/fibers/TimedMutex.h>
 #include <folly/json/DynamicConverter.h>
 #include <folly/logging/xlog.h>
+#include <folly/portability/Asm.h>
 #include <folly/synchronization/SanitizeThread.h>
 #include <folly/hash/Hash.h>
 #include <folly/container/F14Map.h>
@@ -3459,9 +3460,25 @@ CacheAllocator<CacheTrait>::allocateInternalTier(TierId tid,
     if (!fromBgThread) {
       if (auto* mover = backgroundMoverFor(tid, pid, cid)) {
         mover->requestWakeUp();
+        // optionally give the mover a moment to free memory before evicting
+        // in the foreground
+        if (config_.backgroundEvictionWait.count() > 0) {
+          const auto deadline = std::chrono::steady_clock::now() +
+                                config_.backgroundEvictionWait;
+          do {
+            folly::asm_volatile_pause();
+            memory = allocator_[tid]->allocate(pid, requiredSize);
+          } while (memory == nullptr &&
+                   std::chrono::steady_clock::now() < deadline);
+          if (memory != nullptr) {
+            stats_.numBackgroundEvictionWaits.inc();
+          }
+        }
       }
     }
-    memory = findEviction(tid, pid, cid);
+    if (memory == nullptr) {
+      memory = findEviction(tid, pid, cid);
+    }
   }
 
   WriteHandle handle;
@@ -7588,6 +7605,10 @@ bool CacheAllocator<CacheTrait>::startNewBackgroundMover(
   for (TierId tid = 0; tid < getNumTiers(); tid++) {
     if (threadsPerTier[tid] == 0) {
       threadsPerTier[tid] = numClasses;
+    }
+    if (config_.backgroundMoverSkipLastTier && getNumTiers() > 1 &&
+        tid + 1 == getNumTiers()) {
+      threadsPerTier[tid] = 0;
     }
     backgroundMoverTierOffset_[tid] = total;
     total += threadsPerTier[tid];
