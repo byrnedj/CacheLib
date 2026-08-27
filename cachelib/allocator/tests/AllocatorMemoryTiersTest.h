@@ -26,6 +26,7 @@
 #include "cachelib/allocator/CacheAllocatorConfig.h"
 #include "cachelib/allocator/MemoryTierCacheConfig.h"
 #include "cachelib/allocator/tests/TestBase.h"
+#include "cachelib/shm/HugePageTestUtils.h"
 
 namespace facebook {
 namespace cachelib {
@@ -458,6 +459,334 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     ASSERT_TRUE(synced);
   }
 
+ private:
+  using Item = typename AllocatorT::Item;
+
+  // two equally sized tiers, both bound to numa node 0, no slab rebalancing
+  typename AllocatorT::Config makeTieredConfig(
+      size_t cacheSize = 4 * Slab::kSize, const std::string& dir = "/tmp") {
+    typename AllocatorT::Config config;
+    config.setCacheSize(cacheSize);
+    config.enableCachePersistence(dir);
+    config.enablePoolRebalancing(nullptr, std::chrono::seconds{0});
+    config.configureMemoryTiers(
+        {MemoryTierCacheConfig::fromShm().setRatio(1).setMemBind(
+             std::string("0")),
+         MemoryTierCacheConfig::fromShm().setRatio(1).setMemBind(
+             std::string("0"))});
+    return config;
+  }
+
+  // inserts filler items until pred() holds. Fails the test if it does not
+  // hold after a large number of insertions.
+  template <typename Pred>
+  void fillUntil(AllocatorT& alloc,
+                 PoolId pool,
+                 uint32_t valSize,
+                 Pred&& pred,
+                 const std::string& prefix = "filler") {
+    for (int i = 0; i < 1000000; i++) {
+      // polling the stats is expensive, do it every few insertions
+      if (i % 64 == 0 && pred()) {
+        return;
+      }
+      auto handle = alloc.allocate(pool, prefix + std::to_string(i), valSize);
+      ASSERT_NE(handle, nullptr);
+      ASSERT_NO_THROW(alloc.insertOrReplace(handle));
+    }
+    FAIL() << "fill condition never reached";
+  }
+
+  static uint64_t tier0Evictions(AllocatorT& alloc) {
+    return alloc.getGlobalCacheStats().numEvictions.at(0);
+  }
+  static uint64_t tier1Evictions(AllocatorT& alloc) {
+    return alloc.getGlobalCacheStats().numEvictions.at(1);
+  }
+
+ public:
+  // Items moved to tier 1 (and the per tier mm containers / allocators) must
+  // survive a shutdown + SharedMemAttach.
+  void testMultiTiersWarmRestart() {
+    const std::string dir = "/tmp/tiers-restart-" + std::to_string(::getpid());
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig(4 * Slab::kSize, dir);
+
+    std::vector<std::string> keys;
+    uint64_t tier0Items = 0, tier1Items = 0;
+    {
+      auto alloc =
+          std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+      auto pool = alloc->addPool("default",
+                                 alloc->getCacheMemoryStats().ramCacheSize);
+      // fill both tiers, but stop before anything gets evicted from tier 1
+      // so that every inserted key is still in the cache
+      for (int i = 0; tier1Evictions(*alloc) == 0 &&
+                      alloc->getPoolStats(1, pool).numItems() < 200;
+           i++) {
+        auto key = "key" + std::to_string(i);
+        auto handle = alloc->allocate(pool, key, valSize);
+        ASSERT_NE(handle, nullptr);
+        std::memset(handle->getMemory(), static_cast<char>(i % 128), valSize);
+        ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+        keys.push_back(key);
+      }
+      tier0Items = alloc->getPoolStats(0, pool).numItems();
+      tier1Items = alloc->getPoolStats(1, pool).numItems();
+      ASSERT_GT(tier0Items, 0);
+      ASSERT_GT(tier1Items, 0);
+      ASSERT_EQ(tier0Items + tier1Items, keys.size());
+      ASSERT_EQ(alloc->shutDown(), AllocatorT::ShutDownStatus::kSuccess);
+    }
+    {
+      auto alloc =
+          std::make_unique<AllocatorT>(AllocatorT::SharedMemAttach, config);
+      auto pool = alloc->getPoolId("default");
+      ASSERT_NE(pool, Slab::kInvalidPoolId);
+      ASSERT_EQ(alloc->getPoolStats(0, pool).numItems(), tier0Items);
+      ASSERT_EQ(alloc->getPoolStats(1, pool).numItems(), tier1Items);
+      for (size_t i = 0; i < keys.size(); i++) {
+        auto handle = alloc->find(keys[i]);
+        ASSERT_NE(handle, nullptr) << keys[i];
+        ASSERT_EQ(handle->getSize(), valSize);
+        const std::string expected(valSize, static_cast<char>(i % 128));
+        ASSERT_EQ(std::memcmp(handle->getMemory(), expected.data(), valSize),
+                  0)
+            << keys[i];
+      }
+      alloc->shutDown();
+    }
+    util::removePath(dir);
+  }
+
+  // Each tier's shm segment is backed by huge pages when enableHugePages()
+  // is combined with memory tiers. Skipped where 2MB huge pages / a hugetlbfs
+  // mount are not available.
+  void testMultiTiersHugePages() {
+    const PageSize huge{PageSize::kHugePageSize2MB};
+    const size_t cacheSize = 8 * Slab::kSize;
+    if (!hugePagesUsable(huge, true /* posix */) ||
+        !canReserveHugePages(cacheSize, huge)) {
+      GTEST_SKIP() << "2MB HugeTLB pool / hugetlbfs mount not available";
+    }
+    const std::string dir = "/tmp/tiers-huge-" + std::to_string(::getpid());
+    auto config = makeTieredConfig(cacheSize, dir);
+    config.usePosixForShm();
+    config.enableHugePages(huge, detail::hugetlbfsMountFromEnv());
+
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const uint32_t valSize = 1000;
+    fillUntil(*alloc, pool, valSize,
+              [&] { return alloc->getPoolStats(1, pool).numItems() > 100; });
+    ASSERT_GT(alloc->getPoolStats(0, pool).numItems(), 0);
+    ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
+    // items moved to tier 1 are still readable
+    ASSERT_NE(alloc->find("filler0"), nullptr);
+    alloc->shutDown();
+    util::removePath(dir);
+  }
+
+  // An expired item that is picked for eviction from tier 0 is evicted, not
+  // moved to tier 1 (and the move callback is never invoked for it).
+  void testMultiTiersExpiredItemNotMoved() {
+    const std::string key = "victim";
+    const uint32_t valSize = 1000;
+    std::atomic<bool> victimMoved{false};
+    auto config = makeTieredConfig();
+    config.enableMovingOnSlabRelease(
+        [&](Item& oldItem, Item& newItem, Item*) {
+          if (oldItem.getKey() == key) {
+            victimMoved = true;
+          }
+          std::memcpy(newItem.getMemory(), oldItem.getMemory(),
+                      oldItem.getSize());
+        },
+        {});
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    {
+      auto handle = alloc->allocate(pool, key, valSize, 1 /* ttlSecs */);
+      ASSERT_NE(handle, nullptr);
+      ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+    }
+    // let the victim expire; it is the coldest item, so it is the first one
+    // to be picked for eviction from tier 0
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    fillUntil(*alloc, pool, valSize, [&] { return tier0Evictions(*alloc) >= 1; });
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_GE(stats.numEvictions.at(0), 1);
+    ASSERT_FALSE(victimMoved);
+    ASSERT_EQ(alloc->find(key), nullptr);
+    // the expired victim (the first item to be evicted) was not written back
+    // to tier 1; the filler items that followed it may have been
+    ASSERT_LT(stats.numWritebacks.at(0), stats.numEvictions.at(0));
+  }
+
+  // A parent with chained items is evicted from tier 0 rather than moved,
+  // since moving chained items across tiers is not supported.
+  void testMultiTiersChainedItemNotMoved() {
+    const std::string key = "parent";
+    const uint32_t valSize = 1000;
+    std::atomic<bool> parentMoved{false};
+    auto config = makeTieredConfig();
+    config.enableMovingOnSlabRelease(
+        [&](Item& oldItem, Item& newItem, Item*) {
+          if (oldItem.getKey() == key) {
+            parentMoved = true;
+          }
+          std::memcpy(newItem.getMemory(), oldItem.getMemory(),
+                      oldItem.getSize());
+        },
+        {});
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    {
+      auto parent = alloc->allocate(pool, key, valSize);
+      ASSERT_NE(parent, nullptr);
+      for (int i = 0; i < 3; i++) {
+        auto chained = alloc->allocateChainedItem(parent, valSize);
+        ASSERT_NE(chained, nullptr);
+        alloc->addChainedItem(parent, std::move(chained));
+      }
+      ASSERT_NO_THROW(alloc->insertOrReplace(parent));
+      ASSERT_TRUE(parent->hasChainedItem());
+    }
+    fillUntil(*alloc, pool, valSize, [&] { return tier0Evictions(*alloc) >= 1; });
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_GE(stats.numEvictions.at(0), 1);
+    ASSERT_FALSE(parentMoved);
+    ASSERT_EQ(alloc->find(key), nullptr);
+    // the parent (the first item to be evicted) was not written back to
+    // tier 1; the filler items that followed it may have been
+    ASSERT_LT(stats.numWritebacks.at(0), stats.numEvictions.at(0));
+  }
+
+  // The eviction predicate is honored in every tier: a protected item is
+  // never evicted from tier 0 nor from tier 1, and filtered candidates are
+  // accounted for.
+  void testMultiTiersEvictionPredicate() {
+    const std::string key = "protected";
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig();
+    config.setEvictionPredicate(
+        [&](const Item& item) { return item.getKey() != key; });
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    {
+      auto handle = alloc->allocate(pool, key, valSize);
+      ASSERT_NE(handle, nullptr);
+      std::memset(handle->getMemory(), 'p', valSize);
+      ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+    }
+    // make both tiers evict a lot; the protected item stays at the LRU tail
+    // of whichever tier it is in and is skipped over every time
+    fillUntil(*alloc, pool, valSize,
+              [&] { return tier1Evictions(*alloc) >= 1000; });
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_GT(stats.numEvictions.at(0), 0);
+    ASSERT_GT(stats.numEvictions.at(1), 0);
+    ASSERT_GT(stats.numEvictionsFiltered, 0);
+    auto handle = alloc->find(key);
+    ASSERT_NE(handle, nullptr);
+    ASSERT_EQ(std::memcmp(handle->getMemory(), std::string(valSize, 'p').data(),
+                          valSize),
+              0);
+  }
+
+  // With insertToFirstFreeTier, new items go to the first tier with free
+  // memory: tier 0 never evicts, evictions only ever happen in the last tier.
+  void testMultiTiersInsertToFirstFreeTier() {
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig();
+    config.enableInsertToFirstFreeTier();
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 100; });
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_EQ(stats.numEvictions.at(0), 0);
+    ASSERT_EQ(stats.numWritebacks.at(0), 0);
+    ASSERT_GE(stats.numEvictions.at(1), 100);
+    ASSERT_GT(alloc->getPoolStats(0, pool).numItems(), 0);
+    ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
+    // the very first item was never evicted from tier 0
+    ASSERT_NE(alloc->find("filler0"), nullptr);
+  }
+
+  // The background mover keeps targetFree of tier 0 free by moving items to
+  // tier 1 (promotion is currently disabled in BackgroundMover::checkAndRun).
+  void testMultiTiersBackgroundEviction() {
+    const double targetFree = 0.05;
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    config.enableBackgroundMover(std::chrono::milliseconds{100},
+                                 20 /* evictionBatch */,
+                                 0 /* promotionBatch */, targetFree,
+                                 2 /* threads, one per tier */);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const std::vector<uint32_t> sizes{500};
+    this->fillUpPoolUntilEvictions(*alloc, 0 /* tid */, pool, sizes, 20);
+
+    const auto& tier0Pool = alloc->getPoolByTid(pool, 0);
+    const auto cid = tier0Pool.getAllocationClassId(sizes[0]);
+    double usage = tier0Pool.getApproxUsage(cid).second;
+    for (int i = 0; i < 100 && usage > (1 - targetFree); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      usage = tier0Pool.getApproxUsage(cid).second;
+    }
+    ASSERT_LE(usage, 1 - targetFree + 0.01);
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_FALSE(stats.moverStats.empty());
+    uint64_t bgEvicted = 0;
+    for (const auto& ms : stats.moverStats) {
+      bgEvicted += ms.numEvictedItems;
+    }
+    ASSERT_GT(bgEvicted, 0);
+    // items evicted from tier 0 in the background end up in tier 1
+    ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
+    ASSERT_EQ(stats.numEvictions.at(1), 0);
+  }
+
+  // Pool level stats are the sum of the per tier stats.
+  void testMultiTiersStatsAggregation() {
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig();
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 10; });
+    // generate some hits in both tiers
+    for (int i = 0; i < 1000; i++) {
+      alloc->find("filler" + std::to_string(i));
+    }
+    const auto aggregate = alloc->getPoolStats(pool);
+    PoolStats sum = alloc->getPoolStats(0, pool);
+    for (TierId tid = 1; tid < 2; tid++) {
+      sum += alloc->getPoolStats(tid, pool);
+    }
+    ASSERT_GT(aggregate.numItems(), 0);
+    ASSERT_GT(aggregate.numHits(), 0);
+    ASSERT_GT(aggregate.numWritebacks(), 0);
+    ASSERT_EQ(aggregate.numItems(), sum.numItems());
+    ASSERT_EQ(aggregate.numEvictions(), sum.numEvictions());
+    ASSERT_EQ(aggregate.numWritebacks(), sum.numWritebacks());
+    ASSERT_EQ(aggregate.numHits(), sum.numHits());
+    ASSERT_EQ(aggregate.numAllocFailures(), sum.numAllocFailures());
+    // and the global per tier counters agree with the per tier pool stats
+    const auto global = alloc->getGlobalCacheStats();
+    for (TierId tid = 0; tid < 2; tid++) {
+      ASSERT_EQ(global.numEvictions.at(tid),
+                alloc->getPoolStats(tid, pool).numEvictions());
+      ASSERT_EQ(global.numWritebacks.at(tid),
+                alloc->getPoolStats(tid, pool).numWritebacks());
+    }
+  }
 };
 } // namespace tests
 } // namespace cachelib

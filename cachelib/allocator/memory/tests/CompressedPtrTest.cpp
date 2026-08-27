@@ -15,6 +15,7 @@
  */
 
 #include "cachelib/allocator/memory/CompressedPtr.h"
+#include "cachelib/allocator/memory/MemoryAllocator.h"
 #include "cachelib/allocator/memory/tests/TestBase.h"
 
 using namespace facebook::cachelib;
@@ -274,4 +275,82 @@ TEST_F(CompressedPtrTest, Compare) {
             m.unCompress(
                 m.compress<CompressedPtr5B>(nullptr, true /* isMultiTiered */),
                 true /* isMultiTiered */));
+}
+
+// The tier id occupies its own bit in the 5 byte pointer: slab index, alloc
+// index and tier id must round trip independently, including through the
+// serialized form.
+TEST_F(CompressedPtrTest, TierIdRoundTrip5B) {
+  const uint32_t maxMultiTierSlabIdx =
+      (1u << getCompressedPtrNumSlabIdxBits<CompressedPtr5B>(
+           CompressedPtr5B(), true)) -
+      2;
+  const uint32_t maxAllocIdx =
+      (1u << getCompressedPtrNumAllocIdxBits<CompressedPtr5B>()) - 1;
+  for (TierId tid : {0, 1}) {
+    for (uint32_t slabIdx :
+         {0u, 1u, 12345u, maxMultiTierSlabIdx / 2, maxMultiTierSlabIdx}) {
+      for (uint32_t allocIdx : {0u, 1u, maxAllocIdx / 3, maxAllocIdx}) {
+        auto ptr = makeCompressedPtr<CompressedPtr5B>(slabIdx, allocIdx,
+                                                      true /* multi-tier */,
+                                                      tid);
+        ASSERT_FALSE(ptr.isNull());
+        EXPECT_EQ(getCompressedPtrTierId(ptr, true), static_cast<uint32_t>(tid));
+        EXPECT_EQ(getCompressedPtrSlabIdx(ptr, true), slabIdx);
+        EXPECT_EQ(getCompressedPtrAllocIdx(ptr), allocIdx);
+
+        auto restored = makeCompressedPtrFromRaw<CompressedPtr5B>(ptr.getRaw());
+        EXPECT_TRUE(restored == ptr);
+        EXPECT_EQ(getCompressedPtrTierId(restored, true), static_cast<uint32_t>(tid));
+        EXPECT_EQ(getCompressedPtrSlabIdx(restored, true), slabIdx);
+        EXPECT_EQ(getCompressedPtrAllocIdx(restored), allocIdx);
+      }
+    }
+  }
+  // single tier pointers never report a tier id
+  const uint32_t maxSingleTierSlabIdx =
+      (1u << getCompressedPtrNumSlabIdxBits<CompressedPtr5B>(
+           CompressedPtr5B(), false)) -
+      2;
+  auto single =
+      makeCompressedPtr<CompressedPtr5B>(maxSingleTierSlabIdx, maxAllocIdx, false);
+  EXPECT_EQ(getCompressedPtrTierId(single, false), 0u);
+  EXPECT_EQ(getCompressedPtrSlabIdx(single, false), maxSingleTierSlabIdx);
+  EXPECT_EQ(getCompressedPtrAllocIdx(single), maxAllocIdx);
+}
+
+// The multi-tier PtrCompressor figures out which allocator owns a pointer,
+// encodes that as the tier id and decompresses through the right allocator.
+TEST_F(CompressedPtrTest, MultiTierPtrCompressor5B) {
+  const std::set<uint32_t> allocSizes{64, 256, 1024};
+  const size_t allocatorSize = 8 * Slab::kSize;
+  std::vector<std::unique_ptr<MemoryAllocator>> allocators;
+  std::vector<PoolId> pools;
+  for (int tid = 0; tid < 2; tid++) {
+    allocators.emplace_back(std::make_unique<MemoryAllocator>(
+        getDefaultMemoryAllocatorConfig(allocSizes), allocatorSize));
+    pools.push_back(
+        allocators.back()->addPool("pool", 4 * Slab::kSize, allocSizes));
+  }
+  MemoryAllocator::PtrCompressorType<void, CompressedPtr5B> compressor(
+      allocators);
+
+  ASSERT_TRUE(compressor.compress(nullptr).isNull());
+  ASSERT_EQ(compressor.unCompress(CompressedPtr5B()), nullptr);
+
+  for (TierId tid = 0; tid < 2; tid++) {
+    for (uint32_t size : allocSizes) {
+      for (int i = 0; i < 100; i++) {
+        void* ptr = allocators[tid]->allocate(pools[tid], size);
+        ASSERT_NE(ptr, nullptr);
+        auto compressed = compressor.compress(ptr);
+        ASSERT_FALSE(compressed.isNull());
+        EXPECT_EQ(getCompressedPtrTierId(compressed, true), static_cast<uint32_t>(tid));
+        EXPECT_EQ(compressor.unCompress(compressed), ptr);
+        // the other allocator must not claim this pointer
+        EXPECT_FALSE(allocators[1 - tid]->isMemoryInAllocator(ptr));
+        EXPECT_TRUE(allocators[tid]->isMemoryInAllocator(ptr));
+      }
+    }
+  }
 }

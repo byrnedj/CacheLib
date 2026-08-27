@@ -31,6 +31,14 @@ TEST_F(LruAllocatorMemoryTiersTest, MultiTiersRemoveDuringEviction) { this->test
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReplaceDuringEviction) { this->testMultiTiersReplaceDuringEviction(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReplaceDuringEvictionWithReader) { this->testMultiTiersReplaceDuringEvictionWithReader(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReaderDuringSuccessfulEviction) { this->testMultiTiersReaderDuringSuccessfulEviction(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersWarmRestart) { this->testMultiTiersWarmRestart(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersHugePages) { this->testMultiTiersHugePages(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersExpiredItemNotMoved) { this->testMultiTiersExpiredItemNotMoved(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersChainedItemNotMoved) { this->testMultiTiersChainedItemNotMoved(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersEvictionPredicate) { this->testMultiTiersEvictionPredicate(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersInsertToFirstFreeTier) { this->testMultiTiersInsertToFirstFreeTier(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersBackgroundEviction) { this->testMultiTiersBackgroundEviction(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersStatsAggregation) { this->testMultiTiersStatsAggregation(); }
 
 } // end of namespace tests
 } // end of namespace cachelib

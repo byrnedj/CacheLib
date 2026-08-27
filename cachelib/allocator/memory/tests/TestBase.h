@@ -76,6 +76,38 @@ class AllocTestBase : public testing::Test {
     return ptr.numSlabIdxBits(isMultiTiered);
   }
 
+  // helpers to build / decode compressed pointers directly in tests
+  template <typename CompressedPtrType>
+  CompressedPtrType makeCompressedPtr(uint32_t slabIdx,
+                                      uint32_t allocIdx,
+                                      bool isMultiTiered,
+                                      TierId tid = 0) {
+    return CompressedPtrType(slabIdx, allocIdx, isMultiTiered, tid);
+  }
+
+  template <typename CompressedPtrType>
+  CompressedPtrType makeCompressedPtrFromRaw(
+      typename CompressedPtrType::PtrType raw) {
+    return CompressedPtrType(raw);
+  }
+
+  template <typename CompressedPtrType>
+  uint32_t getCompressedPtrTierId(const CompressedPtrType& ptr,
+                                  bool isMultiTiered) {
+    return ptr.getTierId(isMultiTiered);
+  }
+
+  template <typename CompressedPtrType>
+  uint32_t getCompressedPtrSlabIdx(const CompressedPtrType& ptr,
+                                   bool isMultiTiered) {
+    return ptr.getSlabIdx(isMultiTiered);
+  }
+
+  template <typename CompressedPtrType>
+  uint32_t getCompressedPtrAllocIdx(const CompressedPtrType& ptr) {
+    return ptr.getAllocIdx();
+  }
+
   template <typename CompressedPtrType>
   typename CompressedPtrType::PtrType compress(CompressedPtrType ptr,
                                                uint32_t slabIdx,
