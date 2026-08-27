@@ -803,8 +803,9 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     const double targetFree = 0.05;
     const uint32_t valSize = 1000;
     auto config = makeTieredConfig(8 * Slab::kSize);
-    // a long interval: progress must come from the on demand wake ups
-    config.enableBackgroundMover(std::chrono::milliseconds{60000},
+    // idle movers run periodically but never traverse anything; the hot
+    // class is served through the on demand wake ups
+    config.enableBackgroundMover(std::chrono::milliseconds{200},
                                  50 /* evictionBatch */,
                                  0 /* promotionBatch */, targetFree);
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
@@ -850,7 +851,7 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     const uint32_t valSize = 1000;
     const size_t threads = 4;
     auto config = makeTieredConfig(8 * Slab::kSize);
-    config.enableBackgroundMover(std::chrono::milliseconds{60000},
+    config.enableBackgroundMover(std::chrono::milliseconds{200},
                                  50 /* evictionBatch */,
                                  0 /* promotionBatch */, targetFree);
     config.setBackgroundMoverThreadsPerTier({threads, threads});

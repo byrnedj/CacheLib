@@ -4886,9 +4886,25 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
 
   if (!lastTier && evictionData.size() > 0) {
     blankAllocs = allocator_[tid+1]->allocateByCidBatch(pid, cid, evictionData.size());
+    // the next tier is full: make room there by evicting from it, as the
+    // foreground path does, so that the candidates are moved rather than
+    // dropped. Only give up on a candidate if even that fails.
+    if (blankAllocs.size() < evictionData.size()) {
+      // let the next tier's mover restore its free target afterwards
+      if (auto* mover = backgroundMoverFor(tid + 1, pid, cid)) {
+        mover->requestWakeUp();
+      }
+    }
+    while (blankAllocs.size() < evictionData.size()) {
+      void* memory = findEviction(tid + 1, pid, cid);
+      if (memory == nullptr) {
+        break;
+      }
+      blankAllocs.push_back(memory);
+    }
     if (blankAllocs.size() < evictionData.size()) {
       auto toRemove = evictionData.size() - blankAllocs.size();
-      for (int i = 0; i < toRemove; i++) {
+      for (size_t i = 0; i < toRemove; i++) {
         removeData.push_back(std::move(evictionData.back()));
         evictionData.pop_back();
       }
@@ -7508,13 +7524,18 @@ void CacheAllocator<CacheTrait>::rebalanceBackgroundMovers() {
                        return a.weight > b.weight;
                      });
     std::vector<double> load(threads, 0.0);
+    std::vector<size_t> count(threads, 0);
     for (const auto& shard : shards) {
+      // least loaded mover; ties (e.g. no traffic at all) go to the mover
+      // with the fewest classes so that cold classes are spread out
       size_t best = 0;
       for (size_t i = 1; i < threads; i++) {
-        if (load[i] < load[best]) {
+        if (load[i] < load[best] ||
+            (load[i] == load[best] && count[i] < count[best])) {
           best = i;
         }
       }
+      count[best]++;
       auto& moverPlan = plan[backgroundMoverTierOffset_[tid] + best];
       const bool present = std::any_of(
           moverPlan.begin(), moverPlan.end(),
