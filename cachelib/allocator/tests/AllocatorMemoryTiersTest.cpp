@@ -30,6 +30,7 @@ TEST_F(LruAllocatorMemoryTiersTest, MultiTiersValidMixed) { this->testMultiTiers
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersRemoveDuringEviction) { this->testMultiTiersRemoveDuringEviction(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReplaceDuringEviction) { this->testMultiTiersReplaceDuringEviction(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReplaceDuringEvictionWithReader) { this->testMultiTiersReplaceDuringEvictionWithReader(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersReaderDuringSuccessfulEviction) { this->testMultiTiersReaderDuringSuccessfulEviction(); }
 
 } // end of namespace tests
 } // end of namespace cachelib

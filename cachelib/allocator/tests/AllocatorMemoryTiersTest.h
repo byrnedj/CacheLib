@@ -16,11 +16,12 @@
 
 #pragma once
 
-#include <ctype.h>
-#include <fcntl.h>
+#include <folly/synchronization/Baton.h>
 #include <folly/synchronization/Latch.h>
-#include <semaphore.h>
-#include <unistd.h>
+
+#include <atomic>
+#include <cstring>
+#include <thread>
 
 #include "cachelib/allocator/CacheAllocatorConfig.h"
 #include "cachelib/allocator/MemoryTierCacheConfig.h"
@@ -241,75 +242,26 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     t->join();
   }
 
-  inline void gdb_sync1() {
-    for (volatile int i = 0; i < 100; i++)
-      ;
-  }
-  inline void gdb_sync2() {
-    for (volatile int i = 0; i < 100; i++)
-      ;
-  }
-  inline void gdb_sync3() {
-    for (volatile int i = 0; i < 100; i++)
-      ;
-  }
-  using ReadHandle = typename AllocatorT::ReadHandle;
+  // Exercises a reader and a replacement racing with the eviction of an item
+  // from tier 0 to tier 1. The evicting thread is paused inside the move
+  // callback (item marked moving, tier 1 copy allocated, replacement in the
+  // access container not yet attempted). While it is paused:
+  //   1. a reader calls find() on the key and parks on the moving item's wait
+  //      context,
+  //   2. another thread insertOrReplace()s a new item for the same key. The
+  //      hash table swaps the buckets immediately (the old item stops being
+  //      accessible) and the caller then blocks on the old item's wait context
+  //      as well.
+  // Once the evictor resumes, replaceIfAccessible() must fail, the old item
+  // is evicted (not moved), and all waiters are woken up with an empty
+  // handle. The key must resolve to the replacement afterwards.
   void testMultiTiersReplaceDuringEvictionWithReader() {
-    sem_unlink("/gdb1_sem");
-    sem_t* sem = sem_open("/gdb1_sem", O_CREAT | O_EXCL, S_IRUSR | S_IWUSR, 0);
-    int gdbfd =
-        open("/tmp/gdb1.gdb", O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
-    char gdbcmds[] =
-        "set attached=1\n"
-        "break gdb_sync1\n"
-        "break gdb_sync2\n"
-        "break gdb_sync3\n"
-        "break moveRegularItem\n"
-        "c\n"
-        "set scheduler-locking on\n"
-        "thread 1\n"
-        "c\n"
-        "thread 3\n"
-        "c\n"
-        "thread 4\n"
-        "break nativeFutexWaitImpl thread 4\n"
-        "c\n"
-        "thread 3\n"
-        "break nativeFutexWaitImpl thread 3\n"
-        "c\n"
-        "thread 1\n"
-        "break releaseBackToAllocator\n"
-        "c\n"
-        "c\n"
-        "thread 4\n"
-        "c\n"
-        "thread 3\n"
-        "c\n"
-        "thread 1\n"
-        "c\n"
-        "quit\n";
-    int ret = write(gdbfd, gdbcmds, strlen(gdbcmds));
-    int ppid = getpid(); // parent pid
-    int pid = fork();
-    if (pid == 0) {
-      sem_wait(sem);
-      sem_close(sem);
-      sem_unlink("/gdb1_sem");
-      char cmdpid[256];
-      sprintf(cmdpid, "%d", ppid);
-      int f = execlp("gdb", "gdb", "--pid", cmdpid, "--batch-silent",
-                     "--command=/tmp/gdb1.gdb", (char*)0);
-      ASSERT_NE(f, -1);
-    }
-    sem_post(sem);
-    // wait for gdb to run
-    volatile int attached = 0;
-    while (attached == 0)
-      ;
+    const std::string key = "victim";
+    const uint32_t valSize = 100;
 
-    std::unique_ptr<AllocatorT> alloc;
-    PoolId pool;
-    bool quit = false;
+    folly::Baton<> moveStarted;
+    folly::Baton<> resumeMove;
+    std::atomic<bool> synced{false};
 
     typename AllocatorT::Config config;
     config.setCacheSize(4 * Slab::kSize);
@@ -317,9 +269,13 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     auto moveCb = [&](typename AllocatorT::Item& oldItem,
                       typename AllocatorT::Item& newItem,
                       typename AllocatorT::Item* /* parentPtr */) {
+      if (oldItem.getKey() == key && !synced.exchange(true)) {
+        // the evicting thread pauses here, with oldItem marked moving
+        moveStarted.post();
+        resumeMove.wait();
+      }
       std::memcpy(newItem.getMemory(), oldItem.getMemory(), oldItem.getSize());
     };
-
     config.enableMovingOnSlabRelease(moveCb, {});
     // Disable slab rebalancing
     config.enablePoolRebalancing(nullptr, std::chrono::seconds{0});
@@ -329,58 +285,179 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
          MemoryTierCacheConfig::fromShm().setRatio(1).setMemBind(
              std::string("0"))});
 
-    alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     ASSERT_NE(alloc, nullptr);
-    pool = alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
 
-    int i = 0;
-    typename AllocatorT::Item* evicted;
-    std::unique_ptr<std::thread> t;
-    std::unique_ptr<std::thread> r;
-    while (!quit) {
-      auto handle = alloc->allocate(pool, std::to_string(++i),
-                                    std::string("value").size());
+    // the victim is the first (i.e. the coldest) item in tier 0
+    typename AllocatorT::Item* victim = nullptr;
+    {
+      auto handle = alloc->allocate(pool, key, valSize);
       ASSERT_NE(handle, nullptr);
-      if (i == 1) {
-        evicted = static_cast<typename AllocatorT::Item*>(handle.get());
-        folly::Latch latch_t(1);
-        t = std::make_unique<std::thread>([&]() {
-          auto handleNew = alloc->allocate(pool, std::to_string(1),
-                                           std::string("new value").size());
-          ASSERT_NE(handleNew, nullptr);
-          latch_t.count_down();
-          // first breakpoint will be this one because
-          // thread 1 still has more items to fill up the
-          // cache before an evict is evicted
-          gdb_sync1();
-          ASSERT_EQ(evicted->isMoving(), true);
-          // need to suspend thread 1 - who is doing the eviction
-          // gdb will do this for us
-          folly::Latch latch(1);
-          r = std::make_unique<std::thread>([&]() {
-            ASSERT_EQ(evicted->isMoving(), true);
-            latch.count_down();
-            auto handleEvict = alloc->find(std::to_string(1));
-            // does find block until done moving?? yes
-            while (evicted->isMarkedForEviction())
-              ; // move will fail
-            XDCHECK(handleEvict == nullptr) << handleEvict->toString();
-            ASSERT_EQ(handleEvict, nullptr);
-          });
-          latch.wait();
-          gdb_sync2();
-          alloc->insertOrReplace(handleNew);
-          ASSERT_EQ(!evicted->isAccessible(), true); // move failed
-          quit = true;
-        });
-        latch_t.wait();
-      }
+      std::memset(handle->getMemory(), 'v', valSize);
       ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+      victim = handle.get();
     }
-    t->join();
-    r->join();
-    gdb_sync3();
+    // the replacement for the same key, allocated up front so that inserting
+    // it later does not trigger another eviction
+    auto replacement = alloc->allocate(pool, key, valSize);
+    ASSERT_NE(replacement, nullptr);
+    std::memset(replacement->getMemory(), 'r', valSize);
+    auto* replacementPtr = replacement.get();
+
+    // fill tier 0 until the victim gets evicted to tier 1
+    std::atomic<bool> quit{false};
+    std::thread filler([&]() {
+      for (int i = 0; !quit; i++) {
+        auto handle =
+            alloc->allocate(pool, "filler" + std::to_string(i), valSize);
+        EXPECT_NE(handle, nullptr);
+        if (handle) {
+          EXPECT_NO_THROW(alloc->insertOrReplace(handle));
+        }
+      }
+    });
+
+    moveStarted.wait();
+    ASSERT_TRUE(victim->isMoving());
+    ASSERT_TRUE(victim->isAccessible());
+
+    // reader: find() registers a wait context on the moving item and blocks
+    // until the move is resolved. numHandleWaitBlocks is bumped right before
+    // the reader goes to sleep, so use it to know that the reader is parked.
+    const auto waitBlocksBefore =
+        alloc->getGlobalCacheStats().numHandleWaitBlocks;
+    std::thread reader([&]() {
+      auto readerHandle = alloc->find(key);
+      EXPECT_EQ(readerHandle, nullptr);
+    });
+    while (alloc->getGlobalCacheStats().numHandleWaitBlocks ==
+           waitBlocksBefore) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(victim->isMoving());
+
+    // replacer: swaps the hash table bucket right away and then blocks on
+    // the old (moving) item's wait context
+    std::thread replacer([&]() {
+      EXPECT_NO_THROW(alloc->insertOrReplace(replacement));
+    });
+    while (victim->isAccessible()) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(victim->isMoving());
+    ASSERT_TRUE(replacementPtr->isAccessible());
+
+    // let the evictor go: replaceIfAccessible() must fail and the victim must
+    // be evicted rather than moved to tier 1
+    resumeMove.post();
+    reader.join();
+    replacer.join();
+    quit = true;
+    filler.join();
+    // victim may have been recycled by now, don't touch it anymore
+
+    auto handle = alloc->find(key);
+    ASSERT_NE(handle, nullptr);
+    ASSERT_EQ(handle.get(), replacementPtr);
+    ASSERT_EQ(std::memcmp(handle->getMemory(), std::string(valSize, 'r').data(),
+                          valSize),
+              0);
+    ASSERT_TRUE(synced);
   }
+
+  // A reader that parks on an item while it is being moved from tier 0 to
+  // tier 1 must be woken up with a handle to the tier 1 copy, with the data
+  // intact, once the move succeeds.
+  void testMultiTiersReaderDuringSuccessfulEviction() {
+    const std::string key = "victim";
+    const uint32_t valSize = 100;
+
+    folly::Baton<> moveStarted;
+    folly::Baton<> resumeMove;
+    std::atomic<bool> synced{false};
+
+    typename AllocatorT::Config config;
+    config.setCacheSize(4 * Slab::kSize);
+    config.enableCachePersistence("/tmp");
+    auto moveCb = [&](typename AllocatorT::Item& oldItem,
+                      typename AllocatorT::Item& newItem,
+                      typename AllocatorT::Item* /* parentPtr */) {
+      if (oldItem.getKey() == key && !synced.exchange(true)) {
+        moveStarted.post();
+        resumeMove.wait();
+      }
+      std::memcpy(newItem.getMemory(), oldItem.getMemory(), oldItem.getSize());
+    };
+    config.enableMovingOnSlabRelease(moveCb, {});
+    config.enablePoolRebalancing(nullptr, std::chrono::seconds{0});
+    config.configureMemoryTiers(
+        {MemoryTierCacheConfig::fromShm().setRatio(1).setMemBind(
+             std::string("0")),
+         MemoryTierCacheConfig::fromShm().setRatio(1).setMemBind(
+             std::string("0"))});
+
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    ASSERT_NE(alloc, nullptr);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+
+    typename AllocatorT::Item* victim = nullptr;
+    {
+      auto handle = alloc->allocate(pool, key, valSize);
+      ASSERT_NE(handle, nullptr);
+      std::memset(handle->getMemory(), 'v', valSize);
+      ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+      victim = handle.get();
+    }
+
+    std::atomic<bool> quit{false};
+    std::thread filler([&]() {
+      for (int i = 0; !quit; i++) {
+        auto handle =
+            alloc->allocate(pool, "filler" + std::to_string(i), valSize);
+        EXPECT_NE(handle, nullptr);
+        if (handle) {
+          EXPECT_NO_THROW(alloc->insertOrReplace(handle));
+        }
+      }
+    });
+
+    moveStarted.wait();
+    ASSERT_TRUE(victim->isMoving());
+
+    const auto waitBlocksBefore =
+        alloc->getGlobalCacheStats().numHandleWaitBlocks;
+    const typename AllocatorT::Item* movedTo = nullptr;
+    std::thread reader([&]() {
+      auto readerHandle = alloc->find(key);
+      ASSERT_NE(readerHandle, nullptr);
+      // the reader gets the tier 1 copy, not the item that was moved out
+      EXPECT_NE(readerHandle.get(), victim);
+      EXPECT_EQ(std::memcmp(readerHandle->getMemory(),
+                            std::string(valSize, 'v').data(), valSize),
+                0);
+      movedTo = readerHandle.get();
+    });
+    while (alloc->getGlobalCacheStats().numHandleWaitBlocks ==
+           waitBlocksBefore) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(victim->isMoving());
+
+    resumeMove.post();
+    reader.join();
+    quit = true;
+    filler.join();
+
+    ASSERT_NE(movedTo, nullptr);
+    auto handle = alloc->find(key);
+    ASSERT_NE(handle, nullptr);
+    ASSERT_EQ(handle.get(), movedTo);
+    ASSERT_TRUE(synced);
+  }
+
 };
 } // namespace tests
 } // namespace cachelib
