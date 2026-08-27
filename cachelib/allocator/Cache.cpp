@@ -270,7 +270,7 @@ void CacheBase::updateGlobalCacheStats(const std::string& statPrefix) const {
   // Ram Evictions: item evicted from ram but it can be inserted into nvm
   const std::string ramEvictionKey = statPrefix + "ram.evictions";
   counters_.updateDelta(ramEvictionKey,
-                        std::accumulate(stats.numEvictions.begin(), stats.numEvictions.end(), 0));
+                        std::accumulate(stats.numEvictions.begin(), stats.numEvictions.end(), uint64_t{0}));
   // Nvm Evictions: item evicted from nvm but it can be still in ram
   const std::string nvmEvictionKey = statPrefix + "nvm.evictions";
   counters_.updateDelta(nvmEvictionKey, stats.numNvmEvictions);
@@ -312,11 +312,11 @@ void CacheBase::updateGlobalCacheStats(const std::string& statPrefix) const {
   }
 
   counters_.updateDelta(statPrefix + "cache.alloc_attempts",
-                        std::accumulate(stats.allocAttempts.begin(), stats.allocAttempts.end(),0));
+                        std::accumulate(stats.allocAttempts.begin(), stats.allocAttempts.end(), uint64_t{0}));
   counters_.updateDelta(statPrefix + "cache.eviction_attempts",
-                        std::accumulate(stats.evictionAttempts.begin(),stats.evictionAttempts.end(),0));
+                        std::accumulate(stats.evictionAttempts.begin(), stats.evictionAttempts.end(), uint64_t{0}));
   counters_.updateDelta(statPrefix + "cache.alloc_failures",
-                        std::accumulate(stats.allocFailures.begin(),stats.allocFailures.end(),0));
+                        std::accumulate(stats.allocFailures.begin(), stats.allocFailures.end(), uint64_t{0}));
   counters_.updateDelta(statPrefix + "cache.invalid_allocs",
                         stats.invalidAllocs);
 
