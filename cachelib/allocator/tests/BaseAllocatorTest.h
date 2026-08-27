@@ -34,7 +34,6 @@
 #include <thread>
 #include <vector>
 
-#include "cachelib/allocator/BackgroundMoverStrategy.h"
 #include "cachelib/allocator/CCacheAllocator.h"
 #include "cachelib/allocator/FreeMemStrategy.h"
 #include "cachelib/allocator/LruTailAgeStrategy.h"
@@ -1544,11 +1543,13 @@ class BaseAllocatorTest : public AllocatorTest<AllocatorT> {
     // shutDown() callers.
 
     using ShutDownStatus = typename AllocatorT::ShutDownStatus;
-    // Parks a mover thread on first invocation until released
-    class BlockingMoverStrategy : public BackgroundMoverStrategy {
+    // Parks the pool rebalancer thread on first invocation until released
+    class BlockingRebalanceStrategy : public RebalanceStrategy {
      public:
-      std::vector<size_t> calculateBatchSizes(
-          const CacheBase&, std::vector<MemoryDescriptorType>) override {
+      BlockingRebalanceStrategy() : RebalanceStrategy(PickNothingOrTest) {}
+      RebalanceContext pickVictimAndReceiverImpl(const CacheBase&,
+                                                 PoolId,
+                                                 const PoolStats&) override {
         if (!parked_.exchange(true)) {
           entered_.post();
           release_.wait();
@@ -1571,13 +1572,18 @@ class BaseAllocatorTest : public AllocatorTest<AllocatorT> {
     config.enableFastShutdown = true;
 
     AllocatorT alloc(AllocatorT::SharedMemNew, config);
-    alloc.addPool("foobar", alloc.getCacheMemoryStats().ramCacheSize);
+    const auto poolId =
+        alloc.addPool("foobar", alloc.getCacheMemoryStats().ramCacheSize);
+    // the rebalancer only consults its strategy once every slab of the pool
+    // has been allocated
+    this->fillUpPoolUntilEvictions(alloc, poolId, {100}, 20 /* keyLen */);
 
     // Start a background that blocks until released; block the test thread
     // until we're sure the worker is where we want it
-    auto strategy = std::make_shared<BlockingMoverStrategy>();
-    ASSERT_TRUE(alloc.startNewBackgroundEvictor(std::chrono::milliseconds{100},
-                                                strategy, 1 /* threads */));
+    auto strategy = std::make_shared<BlockingRebalanceStrategy>();
+    ASSERT_TRUE(alloc.startNewPoolRebalancer(std::chrono::milliseconds{100},
+                                             strategy,
+                                             0 /* freeAllocThreshold */));
     strategy->entered_.wait();
 
     // Spin until a caller has entered shutDown(), then clear the flag so the
