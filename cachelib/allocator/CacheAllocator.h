@@ -4865,6 +4865,10 @@ bool CacheAllocator<CacheTrait>::handleFailedMove(Item* candidate,
                                                   typename NvmCacheT::PutToken& token, 
                                                   bool isExpired) {
   bool failedToReplace = !candidate->isAccessible();
+  // readers can only be parked on an item that is marked moving; an item
+  // that was directly marked for eviction (last tier, expired, ...) has no
+  // waiters, so skip the move map lookup for it
+  const bool wasMoving = candidate->isMoving();
   if (!token.isValid() && !failedToReplace) {
     token = createPutToken(*candidate);
   }
@@ -4899,7 +4903,9 @@ bool CacheAllocator<CacheTrait>::handleFailedMove(Item* candidate,
   // wake up any readers that wait for the move to complete
   // it's safe to do now, as we have the item marked exclusive and
   // no other reader can be added to the waiters list
-  wakeUpWaiters(candidate->getKey(), {});
+  if (wasMoving) {
+    wakeUpWaiters(candidate->getKey(), {});
+  }
   return true;
 }
 
