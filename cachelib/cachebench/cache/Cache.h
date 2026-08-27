@@ -1459,28 +1459,28 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
     for (auto [cid, stats] : poolStats.mpStats.acStats) {
       allocationClassStats[poolId][cid] = stats;
     }
-    for (TierId tid = 0; tid < cache_->getNumTiers(); tid++) {
-      for (auto cid : cids) {
-        ret.tierAllocationClassStats[MemoryDescriptorType(tid, poolId, cid)] =
-            cache_->getACStats(tid, poolId, cid);
-      }
-    }
   }
 
-  // per tier pool stats
+  // per tier pool stats; the per tier PoolStats already carry the allocation
+  // class stats, so no extra per class lookups are needed
   for (TierId tid = 0; tid < cache_->getNumTiers(); tid++) {
-    PoolStats tierAggregate = cache_->getPoolStats(tid, pools_[0]);
-    auto tierUsageFraction =
-        1.0 - (static_cast<double>(tierAggregate.freeMemoryBytes())) /
-                  tierAggregate.poolUsableSize;
-    ret.tierPoolUsageFraction[tid].push_back(tierUsageFraction);
-    for (size_t pid = 1; pid < pools_.size(); pid++) {
-      auto poolStats = cache_->getPoolStats(tid, static_cast<PoolId>(pid));
-      tierUsageFraction =
+    PoolStats tierAggregate;
+    for (size_t pid = 0; pid < pools_.size(); pid++) {
+      const auto poolId = static_cast<PoolId>(pid);
+      auto poolStats = cache_->getPoolStats(tid, poolId);
+      const auto tierUsageFraction =
           1.0 - (static_cast<double>(poolStats.freeMemoryBytes())) /
                     poolStats.poolUsableSize;
       ret.tierPoolUsageFraction[tid].push_back(tierUsageFraction);
-      tierAggregate += poolStats;
+      for (const auto& [cid, acStats] : poolStats.mpStats.acStats) {
+        ret.tierAllocationClassStats[MemoryDescriptorType(tid, poolId, cid)] =
+            acStats;
+      }
+      if (pid == 0) {
+        tierAggregate = std::move(poolStats);
+      } else {
+        tierAggregate += poolStats;
+      }
     }
     ret.tierNumEvictions.push_back(tierAggregate.numEvictions());
     ret.tierNumWritebacks.push_back(tierAggregate.numWritebacks());
