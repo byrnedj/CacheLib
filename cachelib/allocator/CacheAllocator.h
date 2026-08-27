@@ -3054,14 +3054,25 @@ CacheAllocator<CacheTrait>::createPrivateAllocator() {
   std::vector<std::unique_ptr<MemoryAllocator>> allocators;
 
   if (isOnShm_) {
+    // the temporary shm mapping (used when memory monitoring is enabled on a
+    // cache that is not persisted) is a single region
+    if (getNumTiers() > 1) {
+      throw std::invalid_argument(
+          "Multiple memory tiers are not supported with memory monitoring on "
+          "a non-persistent cache");
+    }
     allocators.emplace_back(std::make_unique<MemoryAllocator>(
                             getAllocatorConfig(config_),
                             tempShm_->getAddr(),
                             config_.getCacheSize()));
   } else {
-    allocators.emplace_back(std::make_unique<MemoryAllocator>(
-                            getAllocatorConfig(config_),
-                            config_.getCacheSize()));
+    // one heap allocator per tier; the numa binding of the tier configs does
+    // not apply to heap memory
+    for (TierId tid = 0; tid < getNumTiers(); tid++) {
+      allocators.emplace_back(std::make_unique<MemoryAllocator>(
+                              getAllocatorConfig(config_),
+                              memoryTierSize(tid)));
+    }
   }
 
   return allocators;

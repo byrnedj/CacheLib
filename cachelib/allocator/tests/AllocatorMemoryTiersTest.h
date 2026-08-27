@@ -753,6 +753,38 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     ASSERT_EQ(stats.numEvictions.at(1), 0);
   }
 
+  // A cache that is not on shared memory gets one heap allocator per tier
+  // and moves items between them like the shm backed one does.
+  void testMultiTiersHeapAllocator() {
+    const uint32_t valSize = 1000;
+    typename AllocatorT::Config config;
+    config.setCacheSize(4 * Slab::kSize);
+    config.enablePoolRebalancing(nullptr, std::chrono::seconds{0});
+    config.configureMemoryTiers({MemoryTierCacheConfig::fromShm().setRatio(1),
+                                 MemoryTierCacheConfig::fromShm().setRatio(1)});
+    auto alloc = std::make_unique<AllocatorT>(config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 10; });
+    const auto stats = alloc->getGlobalCacheStats();
+    ASSERT_GT(stats.numEvictions.at(0), 0);
+    ASSERT_GT(stats.numWritebacks.at(0), 0);
+    ASSERT_GT(alloc->getPoolStats(0, pool).numItems(), 0);
+    ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
+    ASSERT_EQ(alloc->getPoolStats(0, pool).poolSize,
+              alloc->getPoolStats(1, pool).poolSize);
+
+    // memory monitoring on a non persistent cache uses a single temp shm
+    // mapping and does not support multiple tiers
+    typename AllocatorT::Config monitored = config;
+    MemoryMonitor::Config monitorConfig;
+    monitorConfig.mode = MemoryMonitor::ResidentMemory;
+    monitorConfig.upperLimitGB = 1;
+    monitored.enableMemoryMonitor(std::chrono::seconds{1}, monitorConfig);
+    ASSERT_THROW(std::make_unique<AllocatorT>(monitored),
+                 std::invalid_argument);
+  }
+
   // Pool level stats are the sum of the per tier stats.
   void testMultiTiersStatsAggregation() {
     const uint32_t valSize = 1000;
