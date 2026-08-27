@@ -39,6 +39,7 @@ TEST_F(LruAllocatorMemoryTiersTest, MultiTiersEvictionPredicate) { this->testMul
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersInsertToFirstFreeTier) { this->testMultiTiersInsertToFirstFreeTier(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersBackgroundEviction) { this->testMultiTiersBackgroundEviction(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersBackgroundEvictionLastTier) { this->testMultiTiersBackgroundEvictionLastTier(); }
+TEST_F(LruAllocatorMemoryTiersTest, MultiTiersBackgroundMoverPerClass) { this->testMultiTiersBackgroundMoverPerClass(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersHeapAllocator) { this->testMultiTiersHeapAllocator(); }
 TEST_F(LruAllocatorMemoryTiersTest, MultiTiersStatsAggregation) { this->testMultiTiersStatsAggregation(); }
 

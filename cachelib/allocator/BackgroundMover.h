@@ -82,9 +82,19 @@ class BackgroundMover : public PeriodicWorker {
 
   void setAssignedMemory(std::vector<MemoryDescriptorType>&& assignedMemory);
 
-  // return id of the worker responsible for promoting/evicting from particlar
-  // pool and allocation calss (id is in range [0, numWorkers))
+  // return id of the worker (among the numWorkers of a tier) responsible for
+  // the allocation class cid (id is in range [0, numWorkers)). Every worker
+  // owns a set of size classes across all pools, so that a class without
+  // eviction activity does not keep a worker busy.
   static size_t workerId(TierId tid, PoolId pid, ClassId cid, size_t numWorkers);
+
+  // Ask the worker to run soon (e.g. because the foreground had to evict in
+  // one of its classes). Cheap and idempotent while a request is pending.
+  void requestWakeUp() noexcept {
+    if (!wakeUpPending_.exchange(true, std::memory_order_acq_rel)) {
+      wakeUp();
+    }
+  }
 
  private:
   struct TraversalStats {
@@ -131,6 +141,7 @@ class BackgroundMover : public PeriodicWorker {
 
   std::vector<MemoryDescriptorType> assignedMemory_;
   folly::DistributedMutex mutex_;
+  std::atomic<bool> wakeUpPending_{false};
 };
 
 template <typename CacheT>
@@ -167,6 +178,7 @@ BackgroundMover<CacheT>::~BackgroundMover() {
 
 template <typename CacheT>
 void BackgroundMover<CacheT>::work() {
+  wakeUpPending_.store(false, std::memory_order_release);
   try {
     checkAndRun();
   } catch (const std::exception& ex) {
@@ -280,8 +292,9 @@ size_t BackgroundMover<CacheT>::workerId(TierId tid,
                                          ClassId cid,
                                          size_t numWorkers) {
   XDCHECK(numWorkers);
-
-  // TODO: came up with some better sharding (use hashing?)
-  return (tid + pid + cid) % numWorkers;
+  (void)tid;
+  (void)pid;
+  // one worker per size class when numWorkers == number of classes
+  return static_cast<size_t>(cid) % numWorkers;
 }
 }; // namespace facebook::cachelib

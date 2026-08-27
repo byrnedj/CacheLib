@@ -331,8 +331,12 @@ struct CacheConfig : public JSONConfig {
   // time interval to sleep in ms between runs of the background mover
   size_t backgroundMoverIntervalMilSec{0};
 
-  // number of thread used by background mover
+  // number of background mover threads per memory tier; 0 means one thread
+  // per allocation class
   size_t backgroundMoverThreads{0};
+
+  // per tier override of backgroundMoverThreads (one entry per tier)
+  std::vector<uint64_t> backgroundMoverThreadsPerTier{};
 
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.

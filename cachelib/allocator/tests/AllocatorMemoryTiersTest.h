@@ -726,7 +726,7 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     config.enableBackgroundMover(std::chrono::milliseconds{100},
                                  20 /* evictionBatch */,
                                  0 /* promotionBatch */, targetFree,
-                                 2 /* threads, one per tier */);
+                                 1 /* thread per tier */);
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     auto pool =
         alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
@@ -761,8 +761,9 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     auto config = makeTieredConfig(8 * Slab::kSize);
     config.enableBackgroundMover(std::chrono::milliseconds{100},
                                  50 /* evictionBatch */,
-                                 0 /* promotionBatch */, targetFree,
-                                 2 /* threads, one per tier */);
+                                 0 /* promotionBatch */, targetFree);
+    // one thread for tier 0, one per allocation class for tier 1
+    config.setBackgroundMoverThreadsPerTier({1, 0});
     auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
     auto pool =
         alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
@@ -793,6 +794,53 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
       ASSERT_NO_THROW(alloc->insertOrReplace(handle));
     }
     ASSERT_EQ(tier1Evictions(*alloc), tier1EvictionsBefore);
+  }
+
+  // With the default of one mover thread per allocation class, only the
+  // movers owning classes with eviction activity do any work; the foreground
+  // wakes them up on demand, so a long interval keeps the others asleep.
+  void testMultiTiersBackgroundMoverPerClass() {
+    const double targetFree = 0.05;
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    // a long interval: progress must come from the on demand wake ups
+    config.enableBackgroundMover(std::chrono::milliseconds{60000},
+                                 50 /* evictionBatch */,
+                                 0 /* promotionBatch */, targetFree);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const auto numClasses = alloc->getPool(pool).getStats().classIds.size();
+    ASSERT_GT(numClasses, 1);
+    // one mover per class and tier
+    ASSERT_EQ(alloc->getGlobalCacheStats().moverStats.size(), 2 * numClasses);
+
+    // only one class sees traffic
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 100; });
+    const auto& tier1Pool = alloc->getPoolByTid(pool, 1);
+    const auto cid = tier1Pool.getAllocationClassId(valSize);
+    auto usage = tier1Pool.getApproxUsage(cid).second;
+    for (int i = 0; i < 100 && usage > (1 - targetFree); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      usage = tier1Pool.getApproxUsage(cid).second;
+    }
+    ASSERT_LE(usage, 1 - targetFree + 0.01);
+
+    // exactly the movers owning that class did work (one per tier), every
+    // other mover never traversed anything
+    size_t active = 0;
+    for (const auto& ms : alloc->getGlobalCacheStats().moverStats) {
+      if (ms.numTraversals > 0 || ms.numEvictedItems > 0) {
+        active++;
+      }
+    }
+    ASSERT_EQ(active, 2);
+    const auto classStats = alloc->getBackgroundMoverClassStats();
+    for (const auto& [md, counts] : classStats) {
+      if (counts.first > 0) {
+        ASSERT_EQ(md.cid_, cid);
+      }
+    }
   }
 
   // A cache that is not on shared memory gets one heap allocator per tier

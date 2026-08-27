@@ -693,6 +693,11 @@ Cache<Allocator>::Cache(const CacheConfig& config,
       config_.backgroundPromotionBatch,
       config_.backgroundTargetFree,
       config_.backgroundMoverThreads);
+  if (!config_.backgroundMoverThreadsPerTier.empty()) {
+    allocatorConfig_.setBackgroundMoverThreadsPerTier(
+        std::vector<size_t>(config_.backgroundMoverThreadsPerTier.begin(),
+                            config_.backgroundMoverThreadsPerTier.end()));
+  }
 
   allocatorConfig_.insertToFirstFreeTier = config_.insertToFirstFreeTier;
   allocatorConfig_.evictIfNotAccessed = config_.evictIfNotAccessed;

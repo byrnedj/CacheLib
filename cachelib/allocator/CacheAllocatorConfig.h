@@ -318,14 +318,27 @@ class CacheAllocatorConfig {
       std::chrono::seconds ccacheInterval,
       uint32_t ccacheStepSizePercent);
 
-  // Enable the background moveor - scans a tier to look for objects
+  // Enable the background mover - scans a tier to look for objects
   // to move to the next tier or just evict if single tier.
+  //
+  // @param threadsPerTier  number of mover threads for every memory tier.
+  //                        0 (default) creates one thread per configured
+  //                        allocation class, so that every thread owns a
+  //                        single size class; a thread whose class has no
+  //                        eviction activity stays idle. Use
+  //                        setBackgroundMoverThreadsPerTier() to size the
+  //                        tiers differently.
   CacheAllocatorConfig& enableBackgroundMover(
       std::chrono::milliseconds regularInterval,
       size_t evictionBatch,
       size_t promotionBatch,
       double targetFree,
-      size_t threads);
+      size_t threadsPerTier = 0);
+
+  // Number of background mover threads for each memory tier; one entry per
+  // configured tier. 0 for a tier means one thread per allocation class.
+  CacheAllocatorConfig& setBackgroundMoverThreadsPerTier(
+      std::vector<size_t> threadsPerTier);
 
   // This enables an optimization for Pool rebalancing and resizing.
   // The rough idea is to ensure only the least useful items are evicted when
@@ -477,7 +490,7 @@ class CacheAllocatorConfig {
 
   // @return whether background mover thread is enabled
   bool backgroundMoverEnabled() const noexcept {
-    return backgroundMoverInterval.count() > 0 && backgroundMoverThreads > 0;
+    return backgroundMoverInterval.count() > 0 && backgroundMoverEnabled_;
   }
 
   // @return whether memory monitor is enabled
@@ -612,8 +625,16 @@ class CacheAllocatorConfig {
   std::chrono::milliseconds backgroundMoverInterval{
       std::chrono::milliseconds{1000}};
 
-  // number of thread used by background mover
+  // number of background mover threads per memory tier; 0 means one thread
+  // per configured allocation class
   size_t backgroundMoverThreads{0};
+
+  // per tier override of backgroundMoverThreads (empty = use
+  // backgroundMoverThreads for every tier)
+  std::vector<size_t> backgroundMoverThreadsPerTier;
+
+  // set by enableBackgroundMover()
+  bool backgroundMoverEnabled_{false};
 
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.
@@ -1214,6 +1235,14 @@ CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::enableBackgroundMover(
   backgroundPromotionBatch = promotionBatch;
   backgroundTargetFree = targetFree;
   backgroundMoverThreads = moverThreads;
+  backgroundMoverEnabled_ = true;
+  return *this;
+}
+
+template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setBackgroundMoverThreadsPerTier(
+    std::vector<size_t> threadsPerTier) {
+  backgroundMoverThreadsPerTier = std::move(threadsPerTier);
   return *this;
 }
 
@@ -1352,13 +1381,12 @@ const CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::validate() const {
         "Tail hits tracking cannot be enabled on MMTypes except MM2Q.");
   }
 
-  // background mover threads are split evenly across the memory tiers
-  if (backgroundMoverThreads > 0 && memoryTierConfigs.size() > 1 &&
-      backgroundMoverThreads % memoryTierConfigs.size() != 0) {
+  if (!backgroundMoverThreadsPerTier.empty() &&
+      backgroundMoverThreadsPerTier.size() != memoryTierConfigs.size()) {
     throw std::invalid_argument(fmt::format(
-        "backgroundMoverThreads ({}) must be a multiple of the number of "
-        "memory tiers ({})",
-        backgroundMoverThreads, memoryTierConfigs.size()));
+        "backgroundMoverThreadsPerTier has {} entries but {} memory tiers "
+        "are configured",
+        backgroundMoverThreadsPerTier.size(), memoryTierConfigs.size()));
   }
 
   size_t maxCacheSize = T::CompressedPtrType::getMaxAddressableSize();
