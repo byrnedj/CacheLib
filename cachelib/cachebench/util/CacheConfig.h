@@ -338,6 +338,10 @@ struct CacheConfig : public JSONConfig {
   // per tier override of backgroundMoverThreads (one entry per tier)
   std::vector<uint64_t> backgroundMoverThreadsPerTier{};
 
+  // interval of the background mover manager that re-distributes the
+  // allocation classes over the mover threads by bytes evicted; 0 = static
+  size_t backgroundMoverRebalanceIntervalMilSec{0};
+
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.
   double backgroundTargetFree{0.02};

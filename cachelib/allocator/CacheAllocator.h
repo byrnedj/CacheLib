@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 #include <folly/CPortability.h>
+#include <folly/concurrency/AtomicSharedPtr.h>
 #include <folly/Likely.h>
 #include <folly/Random.h>
 #include <folly/ScopeGuard.h>
@@ -846,22 +847,42 @@ class CacheAllocator : public CacheBase {
   // create memory assignment to bg workers
   auto createBgWorkerMemoryAssignments(size_t numWorkers, TierId tid);
 
-  // (re)assign the allocation classes of every tier to its movers
+  // (re)assign the allocation classes of every tier to its movers using the
+  // static one class per thread layout
   void assignBackgroundMoverMemory();
 
-  // the mover responsible for the given allocation class, or nullptr if no
-  // movers are running
+  // install a plan (classes per mover): pushes the assignments to the movers
+  // and rebuilds the class -> movers table used by the foreground
+  void installBackgroundMoverPlan(
+      std::vector<std::vector<BackgroundMoverAssignment>> plan);
+
+  // re-distribute the classes of every tier over its movers in proportion
+  // to the bytes evicted from each class since the last call
+  void rebalanceBackgroundMovers();
+
+  // one of the movers responsible for the given allocation class, or
+  // nullptr if no movers are running
   BackgroundMover<CacheT>* backgroundMoverFor(TierId tid,
                                               PoolId pid,
                                               ClassId cid) noexcept {
-    if (backgroundMover_.empty() ||
-        backgroundMoverThreadsPerTier_[tid] == 0) {
+    if (backgroundMover_.empty()) {
       return nullptr;
     }
+    auto table = backgroundMoverTable_.load(std::memory_order_acquire);
+    if (!table) {
+      return nullptr;
+    }
+    auto it = table->find(MemoryDescriptorType(tid, pid, cid));
+    if (it == table->end() || it->second.empty()) {
+      return nullptr;
+    }
+    const auto& movers = it->second;
     const auto idx =
-        backgroundMoverTierOffset_[tid] +
-        BackgroundMover<CacheT>::workerId(tid, pid, cid,
-                                          backgroundMoverThreadsPerTier_[tid]);
+        movers.size() == 1
+            ? movers[0]
+            : movers[backgroundMoverWakeRoundRobin_.fetch_add(
+                         1, std::memory_order_relaxed) %
+                     movers.size()];
     return backgroundMover_[idx].get();
   }
 
@@ -1325,6 +1346,19 @@ class CacheAllocator : public CacheBase {
   }
 
   // returns the background mover stats per thread
+  // the classes currently assigned to every background mover
+  std::vector<std::vector<BackgroundMoverAssignment>>
+  getBackgroundMoverAssignments() const {
+    std::lock_guard<std::mutex> l(backgroundMoverPlanMutex_);
+    return backgroundMoverPlan_;
+  }
+
+  // number of times the background mover manager rebalanced the movers
+  uint64_t getNumBackgroundMoverRebalances() const {
+    return backgroundMoverManager_ ? backgroundMoverManager_->getNumRebalances()
+                                   : 0;
+  }
+
   std::vector<BackgroundMoverStats> getBackgroundMoverStats() const {
     auto stats = std::vector<BackgroundMoverStats>();
     for (auto& bg : backgroundMover_) {
@@ -2830,6 +2864,19 @@ class CacheAllocator : public CacheBase {
   // backgroundMover_
   std::vector<size_t> backgroundMoverThreadsPerTier_;
   std::vector<size_t> backgroundMoverTierOffset_;
+  // periodically rebalances the classes over the movers (optional)
+  std::unique_ptr<BackgroundMoverManager<CacheT>> backgroundMoverManager_;
+  // current plan: the classes assigned to every mover
+  mutable std::mutex backgroundMoverPlanMutex_;
+  std::vector<std::vector<BackgroundMoverAssignment>> backgroundMoverPlan_;
+  // class -> indices (into backgroundMover_) of the movers working on it;
+  // read by the foreground on allocation failures, replaced on rebalance
+  using BackgroundMoverTable =
+      std::map<MemoryDescriptorType, std::vector<size_t>>;
+  folly::atomic_shared_ptr<const BackgroundMoverTable> backgroundMoverTable_;
+  std::atomic<size_t> backgroundMoverWakeRoundRobin_{0};
+  // eviction counters at the last rebalance, per class
+  std::map<MemoryDescriptorType, uint64_t> backgroundMoverLastEvictions_;
 
   // check whether a pool is a slabs pool
   std::array<bool, MemoryPoolManager::kMaxPools> isCompactCachePool_{};
@@ -7364,6 +7411,8 @@ auto CacheAllocator<CacheTrait>::createBgWorkerMemoryAssignments(
 
 template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::assignBackgroundMoverMemory() {
+  std::vector<std::vector<BackgroundMoverAssignment>> plan(
+      backgroundMover_.size());
   for (TierId tid = 0; tid < getNumTiers(); tid++) {
     const auto threads = backgroundMoverThreadsPerTier_[tid];
     if (threads == 0) {
@@ -7371,9 +7420,131 @@ void CacheAllocator<CacheTrait>::assignBackgroundMoverMemory() {
     }
     auto memoryAssignments = createBgWorkerMemoryAssignments(threads, tid);
     for (size_t i = 0; i < threads; i++) {
-      backgroundMover_[backgroundMoverTierOffset_[tid] + i]->setAssignedMemory(
-          std::move(memoryAssignments[i]));
+      auto& moverPlan = plan[backgroundMoverTierOffset_[tid] + i];
+      for (const auto& md : memoryAssignments[i]) {
+        moverPlan.push_back({md, 1});
+      }
     }
+  }
+  installBackgroundMoverPlan(std::move(plan));
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::installBackgroundMoverPlan(
+    std::vector<std::vector<BackgroundMoverAssignment>> plan) {
+  XDCHECK_EQ(plan.size(), backgroundMover_.size());
+  auto table = std::make_shared<BackgroundMoverTable>();
+  for (size_t i = 0; i < plan.size(); i++) {
+    for (const auto& a : plan[i]) {
+      (*table)[a.md].push_back(i);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> l(backgroundMoverPlanMutex_);
+    for (size_t i = 0; i < plan.size(); i++) {
+      backgroundMover_[i]->setAssignments(plan[i]);
+    }
+    backgroundMoverPlan_ = std::move(plan);
+    backgroundMoverTable_.store(
+        std::shared_ptr<const BackgroundMoverTable>(std::move(table)),
+        std::memory_order_release);
+  }
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::rebalanceBackgroundMovers() {
+  if (backgroundMover_.empty()) {
+    return;
+  }
+  struct Shard {
+    MemoryDescriptorType md;
+    double weight;
+    uint32_t share;
+  };
+  std::vector<std::vector<BackgroundMoverAssignment>> plan(
+      backgroundMover_.size());
+  bool changed = false;
+  for (TierId tid = 0; tid < getNumTiers(); tid++) {
+    const auto threads = backgroundMoverThreadsPerTier_[tid];
+    if (threads == 0) {
+      continue;
+    }
+    // bytes evicted from every class since the last rebalance
+    std::vector<std::pair<MemoryDescriptorType, double>> classBytes;
+    double totalBytes = 0;
+    for (const auto pid : filterCompactCachePools(allocator_[tid]->getPoolIds())) {
+      const auto& pool = getPoolByTid(pid, tid);
+      const auto& allocSizes = pool.getAllocSizes();
+      for (const auto cid : pool.getStats().classIds) {
+        const MemoryDescriptorType md(tid, pid, cid);
+        const uint64_t evictions =
+            (*stats_.regularItemEvictions)[tid][pid][cid].get() +
+            (*stats_.chainedItemEvictions)[tid][pid][cid].get();
+        auto& last = backgroundMoverLastEvictions_[md];
+        const uint64_t delta = evictions > last ? evictions - last : 0;
+        last = evictions;
+        const double bytes = static_cast<double>(delta) * allocSizes[cid];
+        classBytes.emplace_back(md, bytes);
+        totalBytes += bytes;
+      }
+    }
+    // hot classes get several movers (shards), cold classes one shard of
+    // weight 0 so that they end up sharing whatever movers are left
+    std::vector<Shard> shards;
+    for (const auto& [md, bytes] : classBytes) {
+      uint32_t share = 1;
+      if (totalBytes > 0 && bytes > 0) {
+        share = static_cast<uint32_t>(std::max<long>(
+            1, std::lround(threads * bytes / totalBytes)));
+        share = std::min<uint32_t>(share, threads);
+      }
+      for (uint32_t i = 0; i < share; i++) {
+        shards.push_back({md, bytes / share, share});
+      }
+    }
+    // longest processing time first packing onto the movers of the tier
+    std::stable_sort(shards.begin(), shards.end(),
+                     [](const Shard& a, const Shard& b) {
+                       return a.weight > b.weight;
+                     });
+    std::vector<double> load(threads, 0.0);
+    for (const auto& shard : shards) {
+      size_t best = 0;
+      for (size_t i = 1; i < threads; i++) {
+        if (load[i] < load[best]) {
+          best = i;
+        }
+      }
+      auto& moverPlan = plan[backgroundMoverTierOffset_[tid] + best];
+      const bool present = std::any_of(
+          moverPlan.begin(), moverPlan.end(),
+          [&](const auto& a) { return a.md == shard.md; });
+      if (!present) {
+        moverPlan.push_back({shard.md, shard.share});
+      }
+      load[best] += shard.weight;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> l(backgroundMoverPlanMutex_);
+    auto same = [](const auto& a, const auto& b) {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < a.size(); i++) {
+        if (!(a[i].md == b[i].md) || a[i].share != b[i].share) {
+          return false;
+        }
+      }
+      return true;
+    };
+    changed = backgroundMoverPlan_.size() != plan.size();
+    for (size_t i = 0; !changed && i < plan.size(); i++) {
+      changed = !same(backgroundMoverPlan_[i], plan[i]);
+    }
+  }
+  if (changed) {
+    installBackgroundMoverPlan(std::move(plan));
   }
 }
 
@@ -7414,6 +7585,10 @@ bool CacheAllocator<CacheTrait>::startNewBackgroundMover(
   }
   if (result) {
     assignBackgroundMoverMemory();
+    if (config_.backgroundMoverRebalanceInterval.count() > 0) {
+      result = startNewWorker("BgMoverManager", backgroundMoverManager_,
+                              config_.backgroundMoverRebalanceInterval, *this);
+    }
   }
   return result;
 }
@@ -7470,6 +7645,9 @@ template <typename CacheTrait>
 bool CacheAllocator<CacheTrait>::stopBackgroundMover(
     std::chrono::seconds timeout) {
   bool result = true;
+  if (backgroundMoverManager_) {
+    result = stopWorker("BgMoverManager", backgroundMoverManager_, timeout);
+  }
   for (size_t i = 0; i < backgroundMover_.size(); i++) {
     auto ret = stopWorker("BackgroundMover", backgroundMover_[i], timeout);
     result = result && ret;

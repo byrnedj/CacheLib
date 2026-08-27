@@ -340,6 +340,13 @@ class CacheAllocatorConfig {
   CacheAllocatorConfig& setBackgroundMoverThreadsPerTier(
       std::vector<size_t> threadsPerTier);
 
+  // Periodically re-distribute the allocation classes over the mover
+  // threads of each tier in proportion to the bytes evicted from every
+  // class (hot classes get several movers, cold classes share one).
+  // 0 (default) keeps the static one-class-per-thread layout.
+  CacheAllocatorConfig& setBackgroundMoverRebalanceInterval(
+      std::chrono::milliseconds interval);
+
   // This enables an optimization for Pool rebalancing and resizing.
   // The rough idea is to ensure only the least useful items are evicted when
   // we move slab memory around. Come talk to Cache Library team if you think
@@ -635,6 +642,9 @@ class CacheAllocatorConfig {
 
   // set by enableBackgroundMover()
   bool backgroundMoverEnabled_{false};
+
+  // interval of the background mover manager; 0 disables it
+  std::chrono::milliseconds backgroundMoverRebalanceInterval{0};
 
   // How much to keep the cache memory free. This is used by the background
   // mover to decide when to evict items.
@@ -1243,6 +1253,14 @@ template <typename T>
 CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setBackgroundMoverThreadsPerTier(
     std::vector<size_t> threadsPerTier) {
   backgroundMoverThreadsPerTier = std::move(threadsPerTier);
+  return *this;
+}
+
+template <typename T>
+CacheAllocatorConfig<T>&
+CacheAllocatorConfig<T>::setBackgroundMoverRebalanceInterval(
+    std::chrono::milliseconds interval) {
+  backgroundMoverRebalanceInterval = interval;
   return *this;
 }
 

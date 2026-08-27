@@ -698,6 +698,8 @@ Cache<Allocator>::Cache(const CacheConfig& config,
         std::vector<size_t>(config_.backgroundMoverThreadsPerTier.begin(),
                             config_.backgroundMoverThreadsPerTier.end()));
   }
+  allocatorConfig_.setBackgroundMoverRebalanceInterval(
+      std::chrono::milliseconds(config_.backgroundMoverRebalanceIntervalMilSec));
 
   allocatorConfig_.insertToFirstFreeTier = config_.insertToFirstFreeTier;
   allocatorConfig_.evictIfNotAccessed = config_.evictIfNotAccessed;

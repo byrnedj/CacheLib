@@ -55,11 +55,24 @@ struct BackgroundMoverAPIWrapper {
   static unsigned int getNumTiers(C& cache) {
     return cache.getNumTiers();
   }
+  // re-distribute the allocation classes over the movers of every tier
+  // according to the bytes evicted from each class
+  static void rebalanceBackgroundMovers(C& cache) {
+    cache.rebalanceBackgroundMovers();
+  }
 };
 
 // Periodic worker that evicts items from tiers in batches
 // The primary aim is to reduce insertion times for new items in the
 // cache
+// an allocation class assigned to a mover. share is the number of movers
+// that work on the same class: each of them only tries to free 1/share of
+// the class deficit.
+struct BackgroundMoverAssignment {
+  MemoryDescriptorType md;
+  uint32_t share{1};
+};
+
 template <typename CacheT>
 class BackgroundMover : public PeriodicWorker {
  public:
@@ -81,6 +94,8 @@ class BackgroundMover : public PeriodicWorker {
   ClassBgStatsType getPerClassStats() const noexcept { return movesPerClass_; }
 
   void setAssignedMemory(std::vector<MemoryDescriptorType>&& assignedMemory);
+  void setAssignments(std::vector<BackgroundMoverAssignment> assignments);
+  std::vector<BackgroundMoverAssignment> getAssignments() const;
 
   // return id of the worker (among the numWorkers of a tier) responsible for
   // the allocation class cid (id is in range [0, numWorkers)). Every worker
@@ -131,7 +146,7 @@ class BackgroundMover : public PeriodicWorker {
 
   // populates the toFree map for each class with the number of items to free
   std::map<MemoryDescriptorType, size_t> getNumItemsToFree(
-      const std::vector<MemoryDescriptorType>& assignedMemory);
+      const std::vector<BackgroundMoverAssignment>& assignments);
 
   uint64_t numEvictedItems_{0};
   uint64_t numPromotedItems_{0};
@@ -139,7 +154,7 @@ class BackgroundMover : public PeriodicWorker {
 
   ClassBgStatsType movesPerClass_;
 
-  std::vector<MemoryDescriptorType> assignedMemory_;
+  std::vector<BackgroundMoverAssignment> assignedMemory_;
   folly::DistributedMutex mutex_;
   std::atomic<bool> wakeUpPending_{false};
 };
@@ -189,24 +204,42 @@ void BackgroundMover<CacheT>::work() {
 template <typename CacheT>
 void BackgroundMover<CacheT>::setAssignedMemory(
     std::vector<MemoryDescriptorType>&& assignedMemory) {
-  XLOG(INFO, "Class assigned to background worker:");
-  for (auto [tid, pid, cid] : assignedMemory) {
-    XLOGF(INFO, "Tid: {}, Pid: {}, Cid: {}", tid, pid, cid);
+  std::vector<BackgroundMoverAssignment> assignments;
+  assignments.reserve(assignedMemory.size());
+  for (const auto& md : assignedMemory) {
+    assignments.push_back({md, 1});
   }
+  setAssignments(std::move(assignments));
+}
 
-  mutex_.lock_combine([this, &assignedMemory] {
-    this->assignedMemory_ = std::move(assignedMemory);
+template <typename CacheT>
+void BackgroundMover<CacheT>::setAssignments(
+    std::vector<BackgroundMoverAssignment> assignments) {
+  XLOG(DBG, "Classes assigned to background worker:");
+  for (const auto& a : assignments) {
+    XLOGF(DBG, "Tid: {}, Pid: {}, Cid: {}, share: {}", a.md.tid_, a.md.pid_,
+          a.md.cid_, a.share);
+  }
+  mutex_.lock_combine([this, &assignments] {
+    this->assignedMemory_ = std::move(assignments);
   });
+}
+
+template <typename CacheT>
+std::vector<BackgroundMoverAssignment>
+BackgroundMover<CacheT>::getAssignments() const {
+  return const_cast<folly::DistributedMutex&>(mutex_).lock_combine(
+      [this] { return assignedMemory_; });
 }
 
 template <typename CacheT>
 std::map<MemoryDescriptorType, size_t>
 BackgroundMover<CacheT>::getNumItemsToFree(
-    const std::vector<MemoryDescriptorType>& assignedMemory) {
+    const std::vector<BackgroundMoverAssignment>& assignments) {
   std::map<MemoryDescriptorType, size_t> toFree;
-  for (const auto& md : assignedMemory) {
+  for (const auto& assignment : assignments) {
+    const auto& md = assignment.md;
     const auto [tid, pid, cid] = md;
-    const auto& pool = cache_.getPool(pid);
     const auto [activeItems, usage] =
         BackgroundMoverAPIWrapper<CacheT>::getApproxUsage(cache_, tid, pid, cid);
     if (usage < 1 - targetFree_) {
@@ -216,7 +249,9 @@ BackgroundMover<CacheT>::getNumItemsToFree(
       size_t targetItems = maxItems * (1 - targetFree_);
       size_t toFreeItems =
           activeItems > targetItems ? activeItems - targetItems : 0;
-      toFree[md] = toFreeItems;
+      // the deficit is split between the movers working on this class
+      const auto share = std::max<uint32_t>(1, assignment.share);
+      toFree[md] = (toFreeItems + share - 1) / share;
     }
   }
   return toFree;
@@ -230,7 +265,8 @@ void BackgroundMover<CacheT>::checkAndRun() {
   while (true) {
     bool allDone = true;
     bool progress = false;
-    for (auto md : assignedMemory) {
+    for (const auto& assignment : assignedMemory) {
+      const auto md = assignment.md;
       const auto [tid, pid, cid] = md;
       size_t evictionBatch = evictionBatch_;
       size_t promotionBatch = 0; // will enable with multi-tier support
@@ -285,6 +321,32 @@ BackgroundMoverStats BackgroundMover<CacheT>::getStats() const noexcept {
 
   return stats;
 }
+
+// Periodically re-distributes the allocation classes over the background
+// movers of each tier in proportion to the bytes evicted from every class,
+// so that hot classes get several movers and cold classes share one.
+template <typename CacheT>
+class BackgroundMoverManager : public PeriodicWorker {
+ public:
+  explicit BackgroundMoverManager(CacheT& cache) : cache_(cache) {}
+  ~BackgroundMoverManager() override { stop(std::chrono::seconds(0)); }
+
+  uint64_t getNumRebalances() const noexcept { return numRebalances_; }
+
+ private:
+  void work() override final {
+    try {
+      BackgroundMoverAPIWrapper<CacheT>::rebalanceBackgroundMovers(cache_);
+      numRebalances_++;
+    } catch (const std::exception& ex) {
+      XLOGF(ERR, "BackgroundMoverManager interrupted due to exception: {}",
+            ex.what());
+    }
+  }
+
+  CacheT& cache_;
+  std::atomic<uint64_t> numRebalances_{0};
+};
 
 template <typename CacheT>
 size_t BackgroundMover<CacheT>::workerId(TierId tid,

@@ -843,6 +843,88 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     }
   }
 
+  // The background mover manager gives the class with all the eviction
+  // traffic several movers and packs the idle classes onto the rest.
+  void testMultiTiersBackgroundMoverRebalance() {
+    const double targetFree = 0.05;
+    const uint32_t valSize = 1000;
+    const size_t threads = 4;
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    config.enableBackgroundMover(std::chrono::milliseconds{60000},
+                                 50 /* evictionBatch */,
+                                 0 /* promotionBatch */, targetFree);
+    config.setBackgroundMoverThreadsPerTier({threads, threads});
+    config.setBackgroundMoverRebalanceInterval(std::chrono::milliseconds{100});
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const auto numClasses = alloc->getPool(pool).getStats().classIds.size();
+    ASSERT_GT(numClasses, threads);
+    ASSERT_EQ(alloc->getGlobalCacheStats().moverStats.size(), 2 * threads);
+
+    // static layout first: every mover of a tier owns some classes
+    for (const auto& assignments : alloc->getBackgroundMoverAssignments()) {
+      ASSERT_FALSE(assignments.empty());
+    }
+
+    // all eviction traffic in one class
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 500; });
+    const auto cid = alloc->getPoolByTid(pool, 0).getAllocationClassId(valSize);
+    const MemoryDescriptorType hot(0, pool, cid);
+
+    // wait for a rebalance that spreads the hot class over several movers
+    auto moversOfHot = [&] {
+      size_t n = 0;
+      uint32_t share = 0;
+      const auto plan = alloc->getBackgroundMoverAssignments();
+      for (size_t i = 0; i < threads; i++) {
+        for (const auto& a : plan[i]) {
+          if (a.md == hot) {
+            n++;
+            share = a.share;
+          }
+        }
+      }
+      return std::make_pair(n, share);
+    };
+    for (int i = 0; i < 100 && moversOfHot().first < 2; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      // keep evicting so that the manager sees the traffic
+      fillUntil(*alloc, pool, valSize, [&] { return true; });
+      auto handle = alloc->allocate(pool, "more" + std::to_string(i), valSize);
+      ASSERT_NE(handle, nullptr);
+      alloc->insertOrReplace(handle);
+    }
+    const auto [n, share] = moversOfHot();
+    ASSERT_GE(n, 2u);
+    ASSERT_EQ(share, n);
+    ASSERT_GT(alloc->getNumBackgroundMoverRebalances(), 0);
+
+    // every class of tier 0 is still assigned to at least one mover and the
+    // cold classes to exactly one
+    const auto plan = alloc->getBackgroundMoverAssignments();
+    std::map<MemoryDescriptorType, size_t> owners;
+    for (size_t i = 0; i < threads; i++) {
+      for (const auto& a : plan[i]) {
+        owners[a.md]++;
+      }
+    }
+    ASSERT_EQ(owners.size(), numClasses);
+    for (const auto& [md, count] : owners) {
+      if (!(md == hot)) {
+        ASSERT_EQ(count, 1u);
+      }
+    }
+    // the tier must still be kept at targetFree
+    const auto& tier0Pool = alloc->getPoolByTid(pool, 0);
+    auto usage = tier0Pool.getApproxUsage(cid).second;
+    for (int i = 0; i < 100 && usage > (1 - targetFree); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      usage = tier0Pool.getApproxUsage(cid).second;
+    }
+    ASSERT_LE(usage, 1 - targetFree + 0.01);
+  }
+
   // A cache that is not on shared memory gets one heap allocator per tier
   // and moves items between them like the shm backed one does.
   void testMultiTiersHeapAllocator() {
