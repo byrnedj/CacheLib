@@ -217,6 +217,7 @@ void BackgroundMover<CacheT>::checkAndRun() {
                                                    // items to free
   while (true) {
     bool allDone = true;
+    bool progress = false;
     for (auto md : assignedMemory) {
       const auto [tid, pid, cid] = md;
       size_t evictionBatch = evictionBatch_;
@@ -234,6 +235,7 @@ void BackgroundMover<CacheT>::checkAndRun() {
         auto moved = BackgroundMoverAPIWrapper<CacheT>::traverseAndMoveItems(
             cache_, tid, pid, cid, evictionBatch, promotionBatch);
         numEvictedItems_ += moved.first;
+        progress = progress || moved.first > 0 || moved.second > 0;
         toFree[md] > moved.first ? toFree[md] -= moved.first : toFree[md] = 0;
         numPromotedItems_ += moved.second;
         auto curr = movesPerClass_[md];
@@ -245,7 +247,9 @@ void BackgroundMover<CacheT>::checkAndRun() {
         traversalStats_.recordTraversalTime(end > begin ? end - begin : 0);
       }
     }
-    if (shouldStopWork() || allDone) {
+    // stop when done, when asked to, or when a full pass could not move
+    // anything (e.g. every candidate is in use); the next run will retry
+    if (shouldStopWork() || allDone || !progress) {
       break;
     }
   }

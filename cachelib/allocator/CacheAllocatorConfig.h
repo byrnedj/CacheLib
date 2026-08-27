@@ -1352,6 +1352,15 @@ const CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::validate() const {
         "Tail hits tracking cannot be enabled on MMTypes except MM2Q.");
   }
 
+  // background mover threads are split evenly across the memory tiers
+  if (backgroundMoverThreads > 0 && memoryTierConfigs.size() > 1 &&
+      backgroundMoverThreads % memoryTierConfigs.size() != 0) {
+    throw std::invalid_argument(fmt::format(
+        "backgroundMoverThreads ({}) must be a multiple of the number of "
+        "memory tiers ({})",
+        backgroundMoverThreads, memoryTierConfigs.size()));
+  }
+
   size_t maxCacheSize = T::CompressedPtrType::getMaxAddressableSize();
   // Configured cache size should not exceed the maximal addressable space for
   // cache.
