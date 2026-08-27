@@ -424,6 +424,8 @@ class CacheAllocator : public CacheBase {
 
     // item that is candidate for eviction
     Item* candidate;
+    // set once the candidate has been moved to the next tier
+    bool moved{false};
     // acutal alloc that will be recycled
     // back up to allocator
     Item* toRecycle;
@@ -2047,7 +2049,8 @@ class CacheAllocator : public CacheBase {
   // @return pair of [candidate, toRecycle]. Pair of null if reached the end of
   // the eviction queue or no suitable candidate found
   // within the configured number of attempts
-  std::pair<Item*, Item*> getNextCandidate(TierId tid,
+  // returns {candidate, toRecycle, movedToNextTier}
+  std::tuple<Item*, Item*, bool> getNextCandidate(TierId tid,
                                            PoolId pid,
                                            ClassId cid,
                                            unsigned int& searchTries);
@@ -2083,9 +2086,8 @@ class CacheAllocator : public CacheBase {
   // that means the allocation in the next
   // tier failed - so we will continue to
   // evict the item to NVM cache
-  bool handleFailedMove(Item* candidate, 
-                        typename NvmCacheT::PutToken& token, 
-                        bool isExpired);
+  bool handleFailedMove(Item* candidate,
+                        typename NvmCacheT::PutToken& token);
 
   using EvictionIterator = typename MMContainer::LockedIterator;
 
@@ -2387,32 +2389,39 @@ class CacheAllocator : public CacheBase {
     //we now have a list of candidates and toRecycles, they should go back
     //to the allocator and we will do this in batch to avoid AC lock contention
     //note - for chained items - we can't do this in bulk
-    std::vector<size_t> chainedIdx;
+    // Items that were moved to the next tier are still alive there: only
+    // their memory goes back to the allocator, in one batch. Items that were
+    // evicted go through releaseBackToAllocator() so that the remove
+    // callback, item destructor and eviction stats run as on the foreground
+    // eviction path.
     std::vector<Item*> toRecycles;
     std::vector<Item*> blankAllocs; //for promotion
+    size_t evictions = 0;
     size_t idx = 0;
     for (auto& data : evictionData) {
       if (data.chainedItem) {
         XDCHECK(data.candidate->hasChainedItem());
-        chainedIdx.push_back(idx);
+        XDCHECK(!data.moved);
+        releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
+                               false, data.toRecycle);
+        (*stats_.chainedItemEvictions)[tid][pid][cid].inc();
       } else {
         XDCHECK_EQ(data.candidate, data.toRecycle);
-        if (idx < promotionBatch) {
+        evictions++;
+        if (!data.moved) {
+          releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
+                                 false, data.toRecycle);
+        } else if (idx < promotionBatch) {
           blankAllocs.push_back(data.candidate);
         } else {
+          (*stats_.fragmentationSize)[tid][pid][cid].sub(
+              util::getFragmentation(*this, *data.candidate));
           toRecycles.push_back(data.candidate);
         }
       }
       idx++;
     }
-    for (int i = 0; i < chainedIdx.size(); i++) {
-      auto& data = evictionData[chainedIdx[i]];
-      releaseBackToAllocator(*data.candidate, RemoveContext::kNormal, false,
-                             data.toRecycle);
-      (*stats_.chainedItemEvictions)[tid][pid][cid].inc();
-    }
     allocator_[tid]->freeBatch(toRecycles.begin(), toRecycles.end(), pid, cid);
-    size_t evictions = toRecycles.size();
     (*stats_.regularItemEvictions)[tid][pid][cid].add(evictions);
    
     size_t promotions = 0;
@@ -4483,7 +4492,7 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
       typename NvmCacheT::PutToken token{};
       
       removeFromMMContainer(*newAllocs[i]);
-      auto ret = handleFailedMove(candidate, token, false);
+      auto ret = handleFailedMove(candidate, token);
       XDCHECK(ret);
       XDCHECK_EQ(candidate->getRefCountAndFlagsRaw(),0);
       const auto res =
@@ -4495,8 +4504,9 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
 }
 
 template <typename CacheTrait>
-std::pair<typename CacheAllocator<CacheTrait>::Item*,
-          typename CacheAllocator<CacheTrait>::Item*>
+std::tuple<typename CacheAllocator<CacheTrait>::Item*,
+           typename CacheAllocator<CacheTrait>::Item*,
+           bool>
 CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
                                              PoolId pid,
                                              ClassId cid,
@@ -4540,11 +4550,15 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
       typename NvmCacheT::PutToken putToken{};
       const bool evictToNvmCache = lastTier && shouldWriteToNvmCache(*candidate_);
 
-      bool move_ = !lastTier &&
-          config_.evictIfNotAccessed ? candidate_->isAccessed() : true;
-      auto markForEviction = [&candidate_, move_, this]() {
+      const bool move_ =
+          !lastTier &&
+          (config_.evictIfNotAccessed ? candidate_->isAccessed() : true);
+      // sample expiry once; the same value decides how the item is marked and
+      // whether it is moved or evicted below
+      const bool candidateExpired = candidate_->isExpired();
+      auto markForEviction = [&candidate_, move_, candidateExpired, this]() {
         auto markForEvictionResult =
-            (!move_ || candidate_->isExpired())
+            (!move_ || candidateExpired)
                 ? candidate_->markForEviction()
                 : (candidate_->markMoving()
                        ? MarkForEvictionResult::kSuccess
@@ -4608,7 +4622,7 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
       // since we won't be moving the item to the next tier
       toRecycle = toRecycle_;
       candidate = candidate_;
-      isExpired = candidate_->isExpired();
+      isExpired = candidateExpired;
       token = std::move(putToken);
       move = move_;
 
@@ -4625,19 +4639,21 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
   });
 
   if (!toRecycle) {
-    return {candidate, toRecycle};
+    return {candidate, toRecycle, false};
   }
 
   XDCHECK(toRecycle);
   XDCHECK(candidate);
   XDCHECK(candidate->isMoving() || candidate->isMarkedForEviction());
 
+  bool moved = false;
   auto evictedToNext = (!move || isExpired) ? nullptr
       : tryEvictToNextMemoryTier(*candidate, false);
   if (!evictedToNext) {
-    auto ret = handleFailedMove(candidate, token, isExpired);
+    auto ret = handleFailedMove(candidate, token);
     XDCHECK(ret);
   } else {
+    moved = true;
     XDCHECK(!evictedToNext->isMarkedForEviction() && !evictedToNext->isMoving());
     XDCHECK(!candidate->isMarkedForEviction() && !candidate->isMoving());
     XDCHECK(!candidate->isAccessible());
@@ -4649,7 +4665,7 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
 
   XDCHECK(!candidate->isMarkedForEviction() && !candidate->isMoving());
 
-  return {candidate, toRecycle};
+  return {candidate, toRecycle, moved};
 }
 
 // Used for the background movers to get a batch of items
@@ -4692,7 +4708,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
                      : toRecycle_;
 
       typename NvmCacheT::PutToken putToken{};
-      const bool evictToNvmCache = shouldWriteToNvmCache(*candidate_);
+      const bool evictToNvmCache = lastTier && shouldWriteToNvmCache(*candidate_);
 
       bool move = !lastTier && 
           (config_.evictIfNotAccessed ? candidate_->isAccessed() : true) &&
@@ -4751,19 +4767,25 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
       // remove the child from the mmContainer as we will not be evicting
       // it. We could abort right here, but we need to cleanup in case
       // unmarkForEviction() returns 0 - so just go through normal path.
-      if (!toRecycle_->isChainedItem() ||
-          &toRecycle_->asChainedItem().getParentItem(compressor_) ==
-              candidate_) {
+      const bool parentChanged =
+          toRecycle_->isChainedItem() &&
+          &toRecycle_->asChainedItem().getParentItem(compressor_) !=
+              candidate_;
+      if (parentChanged) {
+        // the child now belongs to another parent and stays in the
+        // container; the parent we marked still has to be released
+        ++itr;
+      } else {
         mmContainer.remove(itr);
-        MoveData moveData(candidate_, toRecycle_, nullptr,
-                          isChained_ || candidate_->hasChainedItem(),
-                          candidate_->isExpired(),
-                          std::move(putToken), nullptr);
-        if (move) {
-          evictionData.push_back(std::move(moveData));
-        } else {
-          removeData.push_back(std::move(moveData));
-        }
+      }
+      MoveData moveData(candidate_, toRecycle_, nullptr,
+                        isChained_ || candidate_->hasChainedItem(),
+                        candidate_->isExpired(),
+                        std::move(putToken), nullptr);
+      if (move && !parentChanged) {
+        evictionData.push_back(std::move(moveData));
+      } else {
+        removeData.push_back(std::move(moveData));
       }
     }
   });
@@ -4824,6 +4846,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
     WriteHandle newHandle = std::move(newHandles[i]);
     bool moved = moveRegularItem(*candidate,newHandle, true);
     if (moved) {
+      evictionData[i].moved = true;
       (*stats_.numWritebacks)[tid][pid][cid].inc();
       XDCHECK(candidate->getKey() == newHandle->getKey());
       auto ref = candidate->unmarkMoving();
@@ -4832,7 +4855,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
     } else {
       typename NvmCacheT::PutToken token = std::move(evictionData[i].token);
       removeFromMMContainer(*newAllocs[i]);
-      auto ret = handleFailedMove(candidate,token,evictionData[i].expired);
+      auto ret = handleFailedMove(candidate, token);
       XDCHECK(ret);
     }
   }
@@ -4841,7 +4864,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   for (int i = 0; i < removeData.size(); i++) {
     Item *candidate = removeData[i].candidate;
     typename NvmCacheT::PutToken token = std::move(removeData[i].token);
-    auto ret = handleFailedMove(candidate,token,removeData[i].expired);
+    auto ret = handleFailedMove(candidate, token);
     XDCHECK(ret);
     evictionData.push_back(std::move(removeData[i]));
   }
@@ -4861,9 +4884,8 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
 // tier failed - so we will continue to
 // evict the item to NVM cache
 template <typename CacheTrait>
-bool CacheAllocator<CacheTrait>::handleFailedMove(Item* candidate, 
-                                                  typename NvmCacheT::PutToken& token, 
-                                                  bool isExpired) {
+bool CacheAllocator<CacheTrait>::handleFailedMove(
+    Item* candidate, typename NvmCacheT::PutToken& token) {
   bool failedToReplace = !candidate->isAccessible();
   // readers can only be parked on an item that is marked moving; an item
   // that was directly marked for eviction (last tier, expired, ...) has no
@@ -4876,9 +4898,8 @@ bool CacheAllocator<CacheTrait>::handleFailedMove(Item* candidate,
   // as exclusive since we will not be moving the item to the next tier
   // but rather just evicting all together, no need to
   // markForEvictionWhenMoving
-  if (!candidate->isMarkedForEviction() &&
-      candidate->isMoving()) {
-    auto ret = (isExpired) ? true : candidate->markForEvictionWhenMoving();
+  if (!candidate->isMarkedForEviction() && candidate->isMoving()) {
+    auto ret = candidate->markForEvictionWhenMoving();
     XDCHECK(ret);
   }
   unlinkItemForEviction(*candidate);
@@ -4917,7 +4938,8 @@ CacheAllocator<CacheTrait>::findEviction(TierId tid, PoolId pid, ClassId cid) {
   unsigned int searchTries = 0;
   while (config_.evictionSearchTries == 0 ||
          config_.evictionSearchTries > searchTries) {
-    auto [candidate, toRecycle] = getNextCandidate(tid, pid, cid, searchTries);
+    auto [candidate, toRecycle, moved] =
+        getNextCandidate(tid, pid, cid, searchTries);
 
     // Reached the end of the eviction queue but couldn't find a candidate,
     // start again.
@@ -4934,9 +4956,12 @@ CacheAllocator<CacheTrait>::findEviction(TierId tid, PoolId pid, ClassId cid) {
     }
 
     // check if by releasing the item we intend to, we actually
-    // recycle the candidate.
-    auto ret = releaseBackToAllocator(*candidate, RemoveContext::kEviction,
-                                      /* isNascent */ false, toRecycle);
+    // recycle the candidate. An item that was moved to the next tier is
+    // still alive there: only its memory is released, without running the
+    // remove callback / item destructor or accounting an eviction.
+    auto ret = releaseBackToAllocator(
+        *candidate, moved ? RemoveContext::kNormal : RemoveContext::kEviction,
+        /* isNascent */ moved, toRecycle);
     if (ret == ReleaseRes::kRecycled) {
       return toRecycle;
     }
@@ -6749,7 +6774,7 @@ folly::IOBufQueue CacheAllocator<CacheTrait>::saveStateToIOBuf() {
   {
     std::shared_lock lock(compactCachePoolsLock_);
     for (PoolId pid : pools) {
-      for (unsigned int cid = 0; cid < (*stats_.fragmentationSize)[pid].size();
+      for (unsigned int cid = 0; cid < (*stats_.fragmentationSize)[0][pid].size();
            ++cid) {
         uint64_t fragmentationSize = 0;
         for (TierId tid = 0; tid < getNumTiers(); tid++) {
@@ -7410,9 +7435,11 @@ bool CacheAllocator<CacheTrait>::cleanupStrayShmSegments(
     // even if it does, we want to mark it for destruction.
     ShmManager::removeByName(cacheDir, detail::kShmInfoName, posix,
                              hugePageMountDir);
-    ShmManager::removeByName(cacheDir, detail::kShmCacheName
-                             + std::to_string(0 /* TODO: per tier */), posix,
-                             hugePageMountDir);
+    for (TierId tid = 0; tid < CacheBase::kMaxTiers; tid++) {
+      ShmManager::removeByName(cacheDir,
+                               detail::kShmCacheName + std::to_string(tid),
+                               posix, hugePageMountDir);
+    }
     ShmManager::removeByName(cacheDir, detail::kShmHashTableName, posix,
                              hugePageMountDir);
     ShmManager::removeByName(cacheDir, detail::kShmChainedItemHashTableName,
