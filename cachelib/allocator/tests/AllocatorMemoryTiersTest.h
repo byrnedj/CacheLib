@@ -753,6 +753,48 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
     ASSERT_EQ(stats.numEvictions.at(1), 0);
   }
 
+  // Background eviction from the last tier (no next tier to move to) must
+  // actually free the memory so that the tier stays at targetFree.
+  void testMultiTiersBackgroundEvictionLastTier() {
+    const double targetFree = 0.05;
+    const uint32_t valSize = 1000;
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    config.enableBackgroundMover(std::chrono::milliseconds{100},
+                                 50 /* evictionBatch */,
+                                 0 /* promotionBatch */, targetFree,
+                                 2 /* threads, one per tier */);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    // fill both tiers through the foreground path
+    fillUntil(*alloc, pool, valSize, [&] { return tier1Evictions(*alloc) >= 100; });
+
+    const auto& tier1Pool = alloc->getPoolByTid(pool, 1);
+    const auto cid = tier1Pool.getAllocationClassId(valSize);
+    auto usage = tier1Pool.getApproxUsage(cid).second;
+    for (int i = 0; i < 100 && usage > (1 - targetFree); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      usage = tier1Pool.getApproxUsage(cid).second;
+    }
+    // getApproxUsage counts allocations that were not freed, so memory that
+    // the mover evicted but leaked would keep it at 1.0
+    ASSERT_LE(usage, 1 - targetFree + 0.01);
+    uint64_t bgEvicted = 0;
+    for (const auto& ms : alloc->getGlobalCacheStats().moverStats) {
+      bgEvicted += ms.numEvictedItems;
+    }
+    ASSERT_GT(bgEvicted, 0);
+    // and the freed memory is reusable: new items land in tier 1 without
+    // any foreground eviction there
+    const auto tier1EvictionsBefore = tier1Evictions(*alloc);
+    for (int i = 0; i < 20; i++) {
+      auto handle = alloc->allocate(pool, "late" + std::to_string(i), valSize);
+      ASSERT_NE(handle, nullptr);
+      ASSERT_NO_THROW(alloc->insertOrReplace(handle));
+    }
+    ASSERT_EQ(tier1Evictions(*alloc), tier1EvictionsBefore);
+  }
+
   // A cache that is not on shared memory gets one heap allocator per tier
   // and moves items between them like the shm backed one does.
   void testMultiTiersHeapAllocator() {

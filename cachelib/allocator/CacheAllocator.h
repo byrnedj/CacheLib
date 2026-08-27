@@ -2399,18 +2399,20 @@ class CacheAllocator : public CacheBase {
     size_t evictions = 0;
     size_t idx = 0;
     for (auto& data : evictionData) {
+      // toRecycle is nullptr on purpose: nothing reuses the memory here, so
+      // releaseBackToAllocator() has to free it instead of handing it back
       if (data.chainedItem) {
         XDCHECK(data.candidate->hasChainedItem());
         XDCHECK(!data.moved);
         releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
-                               false, data.toRecycle);
+                               false, nullptr);
         (*stats_.chainedItemEvictions)[tid][pid][cid].inc();
       } else {
         XDCHECK_EQ(data.candidate, data.toRecycle);
         evictions++;
         if (!data.moved) {
           releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
-                                 false, data.toRecycle);
+                                 false, nullptr);
         } else if (idx < promotionBatch) {
           blankAllocs.push_back(data.candidate);
         } else {
