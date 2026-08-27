@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <fmt/core.h>
+
 #include <folly/logging/xlog.h>
 
 #include <memory>
@@ -402,6 +404,11 @@ class PtrCompressor {
       if (allocators_[tid]->isMemoryInAllocator(
               static_cast<const void*>(uncompressed)))
         break;
+    }
+    if (tid == allocators_.size()) {
+      throw std::invalid_argument(
+          fmt::format("Invalid pointer {}: not owned by any memory tier",
+                      fmt::ptr(uncompressed)));
     }
     bool isMultiTiered = allocators_.size() > 1;
     auto cptr = allocators_[tid]->template compress<CompressedPtrType>(
