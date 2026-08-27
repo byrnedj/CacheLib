@@ -213,19 +213,18 @@ class ObjectCacheStressor : public CacheStressorBase {
       ret.numEvictions = aggregate->numEvictions();
     }
     ret.numItems = cache_->getNumEntries();
-    ret.evictAttempts = cacheStats.evictionAttempts;
-    ret.allocAttempts = cacheStats.allocAttempts;
-    ret.allocFailures = cacheStats.allocFailures;
+    // the allocator reports these per memory tier; report totals here
+    auto sumTiers = [](const std::vector<uint64_t>& v) {
+      return std::accumulate(v.begin(), v.end(), uint64_t{0});
+    };
+    ret.tierEvictAttempts = cacheStats.evictionAttempts;
+    ret.tierAllocAttempts = cacheStats.allocAttempts;
+    ret.tierAllocFailures = cacheStats.allocFailures;
+    ret.evictAttempts = sumTiers(cacheStats.evictionAttempts);
+    ret.allocAttempts = sumTiers(cacheStats.allocAttempts);
+    ret.allocFailures = sumTiers(cacheStats.allocFailures);
 
-    ret.backgndEvicStats.nEvictedItems = cacheStats.evictionStats.numMovedItems;
-    ret.backgndEvicStats.nTraversals = cacheStats.evictionStats.runCount;
-    ret.backgndEvicStats.nClasses = cacheStats.evictionStats.totalClasses;
-    ret.backgndEvicStats.evictionSize =
-        cacheStats.evictionStats.totalBytesMoved;
-
-    ret.backgndPromoStats.nPromotedItems =
-        cacheStats.promotionStats.numMovedItems;
-    ret.backgndPromoStats.nTraversals = cacheStats.promotionStats.runCount;
+    ret.backgroundMoverStats = cacheStats.moverStats;
 
     ret.numCacheGets = cacheStats.numCacheGets;
     ret.numCacheGetMiss = cacheStats.numCacheGetMiss;

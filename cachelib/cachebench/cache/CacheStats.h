@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cachelib/allocator/Cache.h"
+#include "cachelib/allocator/CacheStats.h"
 #include "cachelib/allocator/memory/MemoryAllocatorStats.h"
 #include "cachelib/allocator/memory/Slab.h"
 #include "cachelib/cachebench/cache/StatsBase.h"
@@ -147,8 +149,8 @@ inline std::vector<BlockCacheLatencyStats> getBlockCacheLatencyStats(
 
 class Stats : public StatsBase {
  public:
-  BackgroundEvictionStats backgndEvicStats;
-  BackgroundPromotionStats backgndPromoStats;
+  // per background mover thread stats (multi-tier background movers)
+  std::vector<BackgroundMoverStats> backgroundMoverStats;
   DramIteratorStats dramIteratorStats;
 
   uint64_t numEvictions{0};
@@ -159,6 +161,18 @@ class Stats : public StatsBase {
   uint64_t allocFailures{0};
 
   std::vector<double> poolUsageFraction;
+
+  // Per memory tier stats, indexed by TierId. The scalar counters above are
+  // totals across all tiers.
+  std::vector<uint64_t> tierNumEvictions;
+  std::vector<uint64_t> tierNumWritebacks;
+  std::vector<uint64_t> tierNumCacheHits;
+  std::vector<uint64_t> tierNumItems;
+  std::vector<uint64_t> tierEvictAttempts;
+  std::vector<uint64_t> tierAllocAttempts;
+  std::vector<uint64_t> tierAllocFailures;
+  std::map<TierId, std::vector<double>> tierPoolUsageFraction;
+  std::map<MemoryDescriptorType, ACStats> tierAllocationClassStats;
 
   uint64_t numCacheGets{0};
   uint64_t numCacheGetMiss{0};
@@ -238,8 +252,10 @@ class Stats : public StatsBase {
 
   std::unordered_map<std::string, uint64_t> eventTrackerCounters;
 
-  std::map<PoolId, std::map<ClassId, uint64_t>> backgroundEvictionClasses;
-  std::map<PoolId, std::map<ClassId, uint64_t>> backgroundPromotionClasses;
+  // per (tier, pool, class) background mover counters: {evicted, promoted}
+  using ClassBgStatsType =
+      std::map<MemoryDescriptorType, std::pair<size_t, size_t>>;
+  ClassBgStatsType backgroundMoverClasses;
 
   // errors from the nvm engine.
   std::unordered_map<std::string, double> nvmErrors;
@@ -250,12 +266,29 @@ class Stats : public StatsBase {
     aggregated_ = true;
     auto& other = otherBase.as<Stats>();
 
-    backgndEvicStats.nEvictedItems += other.backgndEvicStats.nEvictedItems;
-    backgndEvicStats.nTraversals += other.backgndEvicStats.nTraversals;
-    backgndEvicStats.nClasses += other.backgndEvicStats.nClasses;
-    backgndEvicStats.evictionSize += other.backgndEvicStats.evictionSize;
-    backgndPromoStats.nPromotedItems += other.backgndPromoStats.nPromotedItems;
-    backgndPromoStats.nTraversals += other.backgndPromoStats.nTraversals;
+    // background mover threads are reported per instance; concatenate them
+    backgroundMoverStats.insert(backgroundMoverStats.end(),
+                                other.backgroundMoverStats.begin(),
+                                other.backgroundMoverStats.end());
+    for (const auto& [md, counts] : other.backgroundMoverClasses) {
+      backgroundMoverClasses[md].first += counts.first;
+      backgroundMoverClasses[md].second += counts.second;
+    }
+    auto addTierVec = [](auto& dst, const auto& src) {
+      if (dst.size() < src.size()) {
+        dst.resize(src.size(), 0);
+      }
+      for (size_t i = 0; i < src.size(); i++) {
+        dst[i] += src[i];
+      }
+    };
+    addTierVec(tierNumEvictions, other.tierNumEvictions);
+    addTierVec(tierNumWritebacks, other.tierNumWritebacks);
+    addTierVec(tierNumCacheHits, other.tierNumCacheHits);
+    addTierVec(tierNumItems, other.tierNumItems);
+    addTierVec(tierEvictAttempts, other.tierEvictAttempts);
+    addTierVec(tierAllocAttempts, other.tierAllocAttempts);
+    addTierVec(tierAllocFailures, other.tierAllocFailures);
     accumulateDramIteratorStats(dramIteratorStats, other.dramIteratorStats);
 
     numEvictions += other.numEvictions;
@@ -358,6 +391,29 @@ class Stats : public StatsBase {
         << std::endl;
     out << fmt::format("RAM Evictions : {}", numEvictions) << std::endl;
 
+    const auto nTiers = tierNumItems.size();
+    if (nTiers > 1) {
+      for (TierId tid = 0; tid < nTiers; tid++) {
+        out << fmt::format("Tier {} Items : {}", tid, tierNumItems[tid])
+            << std::endl;
+        out << fmt::format("Tier {} Alloc Attempts: {} Success: {:.2f}%", tid,
+                           tierAllocAttempts[tid],
+                           invertPctFn(tierAllocFailures[tid],
+                                       tierAllocAttempts[tid]))
+            << std::endl;
+        out << fmt::format("Tier {} Evict Attempts: {} Success: {:.2f}%", tid,
+                           tierEvictAttempts[tid],
+                           pctFn(tierNumEvictions[tid], tierEvictAttempts[tid]))
+            << std::endl;
+        out << fmt::format(
+                   "Tier {} Evictions : {} Writebacks: {} Success: {:.2f}%",
+                   tid, tierNumEvictions[tid], tierNumWritebacks[tid],
+                   invertPctFn(tierNumEvictions[tid] - tierNumWritebacks[tid],
+                               tierNumEvictions[tid]))
+            << std::endl;
+      }
+    }
+
     auto foreachAC = [](const auto& map, auto cb) {
       for (auto& pidStat : map) {
         for (auto& cidStat : pidStat.second) {
@@ -366,11 +422,38 @@ class Stats : public StatsBase {
       }
     };
 
+    auto foreachTierAC = [](const auto& map, auto cb) {
+      for (const auto& [md, value] : map) {
+        cb(md.tid_, md.pid_, md.cid_, value);
+      }
+    };
+
     if (!aggregated_) {
       for (auto pid = 0U; pid < poolUsageFraction.size(); pid++) {
         out << fmt::format("Fraction of pool {} used : {:.2f}", pid,
                            poolUsageFraction[pid])
             << std::endl;
+      }
+      if (nTiers > 1) {
+        for (const auto& [tid, usageFraction] : tierPoolUsageFraction) {
+          for (auto pid = 0U; pid < usageFraction.size(); pid++) {
+            out << fmt::format("Tier {} fraction of pool {} used : {:.2f}",
+                               tid, pid, usageFraction[pid])
+                << std::endl;
+          }
+        }
+        if (FLAGS_report_ac_memory_usage_stats != "") {
+          foreachTierAC(
+              tierAllocationClassStats,
+              [&](auto tid, auto pid, auto cid, const auto& stats) {
+                out << fmt::format(
+                           "tid{:2} pid{:2} cid{:4} allocSize: {:8} "
+                           "memorySize: {:12} usageFraction: {:4.2f}",
+                           tid, pid, cid, stats.allocSize,
+                           stats.totalAllocatedSize(), stats.usageFraction())
+                    << std::endl;
+              });
+        }
       }
 
       if (FLAGS_report_ac_memory_usage_stats != "") {
@@ -433,6 +516,13 @@ class Stats : public StatsBase {
       out << fmt::format("Cache Gets    : {}", numCacheGets) << std::endl;
       out << fmt::format("Hit Ratio     : {:6.2f}%", overallHitRatio)
           << std::endl;
+      if (tierNumCacheHits.size() > 1) {
+        for (TierId tid = 0; tid < tierNumCacheHits.size(); tid++) {
+          out << fmt::format("Tier {} Hit Ratio     : {:6.2f}%", tid,
+                             pctFn(tierNumCacheHits[tid], numCacheGets))
+              << std::endl;
+        }
+      }
 
       if (FLAGS_report_api_latency && !aggregated_) {
         auto printLatencies =
@@ -459,43 +549,61 @@ class Stats : public StatsBase {
       }
     }
 
-    if (!backgroundEvictionClasses.empty() &&
-        backgndEvicStats.nEvictedItems > 0) {
-      out << "== Class Background Eviction Counters Map ==" << std::endl;
-      if (!aggregated_) {
-        foreachAC(backgroundEvictionClasses,
-                  [&](auto pid, auto cid, auto evicted) {
-                    out << fmt::format("pid{:2} cid{:4} evicted: {:4}", pid,
-                                       cid, evicted)
-                        << std::endl;
-                  });
+    size_t bgId = 1;
+    size_t totalBgEvicted = 0;
+    size_t totalBgPromoted = 0;
+    for (const auto& bgWorkerStats : backgroundMoverStats) {
+      if (bgWorkerStats.numEvictedItems > 0 ||
+          bgWorkerStats.numPromotedItems > 0) {
+        out << fmt::format(" == Background Mover {} Threads ==", bgId)
+            << std::endl;
+        if (bgWorkerStats.numEvictedItems > 0) {
+          out << fmt::format("Evicted Items: {}",
+                             bgWorkerStats.numEvictedItems)
+              << std::endl;
+        }
+        if (bgWorkerStats.numPromotedItems > 0) {
+          out << fmt::format("Promoted Items: {}",
+                             bgWorkerStats.numPromotedItems)
+              << std::endl;
+        }
+        out << fmt::format("Traversals: {}\n"
+                           "Run Count: {}\n"
+                           "Avg Time Per Traversal in ns: {}\n"
+                           "Avg Items Evicted: {:.2f}",
+                           bgWorkerStats.numTraversals, bgWorkerStats.runCount,
+                           bgWorkerStats.avgTraversalTimeNs,
+                           bgWorkerStats.numTraversals == 0
+                               ? 0.0
+                               : static_cast<double>(
+                                     bgWorkerStats.numEvictedItems) /
+                                     static_cast<double>(
+                                         bgWorkerStats.numTraversals))
+            << std::endl;
+        totalBgEvicted += bgWorkerStats.numEvictedItems;
+        totalBgPromoted += bgWorkerStats.numPromotedItems;
+        bgId++;
       }
-
-      out << fmt::format("Background Evicted Items : {}",
-                         backgndEvicStats.nEvictedItems)
-          << std::endl;
-      out << fmt::format("Background Evictor Traversals : {}",
-                         backgndEvicStats.nTraversals)
-          << std::endl;
     }
 
-    if (!backgroundPromotionClasses.empty() &&
-        backgndPromoStats.nPromotedItems > 0) {
-      out << "== Class Background Promotion Counters Map ==" << std::endl;
+    if (!backgroundMoverClasses.empty() &&
+        (totalBgEvicted || totalBgPromoted)) {
+      out << "== Per Class Background Movers Counters ==" << std::endl;
       if (!aggregated_) {
-        foreachAC(backgroundPromotionClasses,
-                  [&](auto pid, auto cid, auto promoted) {
-                    out << fmt::format("pid{:2} cid{:4} promoted: {:4}", pid,
-                                       cid, promoted)
-                        << std::endl;
-                  });
+        foreachTierAC(backgroundMoverClasses,
+                      [&](auto tid, auto pid, auto cid, const auto& pair) {
+                        if (pair.first > 0 || pair.second > 0) {
+                          out << fmt::format("tid{:2} pid{:2} cid{:4} "
+                                             "evicted: {:4} promoted: {:4}",
+                                             tid, pid, cid, pair.first,
+                                             pair.second)
+                              << std::endl;
+                        }
+                      });
       }
-
-      out << fmt::format("Background Promoted Items : {}",
-                         backgndPromoStats.nPromotedItems)
+      out << fmt::format("Background Evicted Items : {}", totalBgEvicted)
           << std::endl;
-      out << fmt::format("Background Promoter Traversals : {}",
-                         backgndPromoStats.nTraversals)
+      out << fmt::format("Background Promoted Items : {}", totalBgPromoted)
           << std::endl;
     }
 

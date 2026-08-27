@@ -751,7 +751,7 @@ class ObjectCache : public ObjectCacheBase<AllocatorT> {
   }
 
   EvictionIterator getEvictionIterator(PoolId pid) const noexcept {
-    auto& mmContainer = this->l1Cache_->getMMContainer(pid, 0 /* classId */);
+    auto& mmContainer = this->l1Cache_->getMMContainer(0 /* tierId */, pid, 0 /* classId */);
     return mmContainer.getEvictionIterator();
   }
 

@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <numeric>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -685,6 +686,16 @@ Cache<Allocator>::Cache(const CacheConfig& config,
   if (!config_.memoryTierConfigs.empty()) {
     allocatorConfig_.configureMemoryTiers(config_.memoryTierConfigs);
   }
+
+  allocatorConfig_.enableBackgroundMover(
+      std::chrono::milliseconds(config_.backgroundMoverIntervalMilSec),
+      config_.backgroundEvictionBatch,
+      config_.backgroundPromotionBatch,
+      config_.backgroundTargetFree,
+      config_.backgroundMoverThreads);
+
+  allocatorConfig_.insertToFirstFreeTier = config_.insertToFirstFreeTier;
+  allocatorConfig_.evictIfNotAccessed = config_.evictIfNotAccessed;
 
   auto cleanupGuard = folly::makeGuard([&] {
     if (!nvmCacheFilePath_.empty()) {
@@ -1448,6 +1459,33 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
     for (auto [cid, stats] : poolStats.mpStats.acStats) {
       allocationClassStats[poolId][cid] = stats;
     }
+    for (TierId tid = 0; tid < cache_->getNumTiers(); tid++) {
+      for (auto cid : cids) {
+        ret.tierAllocationClassStats[MemoryDescriptorType(tid, poolId, cid)] =
+            cache_->getACStats(tid, poolId, cid);
+      }
+    }
+  }
+
+  // per tier pool stats
+  for (TierId tid = 0; tid < cache_->getNumTiers(); tid++) {
+    PoolStats tierAggregate = cache_->getPoolStats(tid, pools_[0]);
+    auto tierUsageFraction =
+        1.0 - (static_cast<double>(tierAggregate.freeMemoryBytes())) /
+                  tierAggregate.poolUsableSize;
+    ret.tierPoolUsageFraction[tid].push_back(tierUsageFraction);
+    for (size_t pid = 1; pid < pools_.size(); pid++) {
+      auto poolStats = cache_->getPoolStats(tid, static_cast<PoolId>(pid));
+      tierUsageFraction =
+          1.0 - (static_cast<double>(poolStats.freeMemoryBytes())) /
+                    poolStats.poolUsableSize;
+      ret.tierPoolUsageFraction[tid].push_back(tierUsageFraction);
+      tierAggregate += poolStats;
+    }
+    ret.tierNumEvictions.push_back(tierAggregate.numEvictions());
+    ret.tierNumWritebacks.push_back(tierAggregate.numWritebacks());
+    ret.tierNumCacheHits.push_back(tierAggregate.numHits());
+    ret.tierNumItems.push_back(tierAggregate.numItems());
   }
 
   const auto cacheStats = cache_->getGlobalCacheStats();
@@ -1461,18 +1499,19 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
   ret.allocationClassStats = allocationClassStats;
   ret.numEvictions = aggregate.numEvictions();
   ret.numItems = aggregate.numItems();
-  ret.evictAttempts = cacheStats.evictionAttempts;
-  ret.allocAttempts = cacheStats.allocAttempts;
-  ret.allocFailures = cacheStats.allocFailures;
+  // the allocator reports these per tier; keep totals in the scalar fields
+  auto sumTiers = [](const std::vector<uint64_t>& v) {
+    return std::accumulate(v.begin(), v.end(), uint64_t{0});
+  };
+  ret.tierEvictAttempts = cacheStats.evictionAttempts;
+  ret.tierAllocAttempts = cacheStats.allocAttempts;
+  ret.tierAllocFailures = cacheStats.allocFailures;
+  ret.evictAttempts = sumTiers(cacheStats.evictionAttempts);
+  ret.allocAttempts = sumTiers(cacheStats.allocAttempts);
+  ret.allocFailures = sumTiers(cacheStats.allocFailures);
 
-  ret.backgndEvicStats.nEvictedItems = cacheStats.evictionStats.numMovedItems;
-  ret.backgndEvicStats.nTraversals = cacheStats.evictionStats.runCount;
-  ret.backgndEvicStats.nClasses = cacheStats.evictionStats.totalClasses;
-  ret.backgndEvicStats.evictionSize = cacheStats.evictionStats.totalBytesMoved;
-
-  ret.backgndPromoStats.nPromotedItems =
-      cacheStats.promotionStats.numMovedItems;
-  ret.backgndPromoStats.nTraversals = cacheStats.promotionStats.runCount;
+  ret.backgroundMoverStats = cacheStats.moverStats;
+  ret.backgroundMoverClasses = cache_->getBackgroundMoverClassStats();
 
   ret.numCacheGets = cacheStats.numCacheGets;
   ret.numCacheGetMiss = cacheStats.numCacheGetMiss;
@@ -1522,11 +1561,6 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
   if (config_.printNvmCounters) {
     ret.nvmCounters = cache_->getNvmCacheStatsMap().toMap();
   }
-
-  ret.backgroundEvictionClasses =
-      cache_->getBackgroundMoverClassStats(MoverDir::Evict);
-  ret.backgroundPromotionClasses =
-      cache_->getBackgroundMoverClassStats(MoverDir::Promote);
 
   // nvm stats from navy
   if (!isRamOnly() && !navyStats.empty()) {

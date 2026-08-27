@@ -21,10 +21,25 @@ include "thrift/annotation/thrift.thrift"
 
 @thrift.AllowLegacyMissingUris
 package;
+include "cachelib/allocator/memory/serialize/objects.thrift"
 
 // Adding a new "required" field will cause the cache to be dropped
 // in the next release for our users. If the field needs to be required,
 // make sure to communicate that with our users.
+
+struct MemoryAllocatorCollection {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required map<i32, MemoryAllocatorObject> allocators;
+}
+
+struct MemoryDescriptorObject {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required i32 tid;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  2: required i32 pid;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  3: required i32 cid;
+}
 
 struct CacheAllocatorMetadata {
   @thrift.AllowUnsafeRequiredFieldQualifier
@@ -101,7 +116,7 @@ struct MMLruObject {
 
 struct MMLruCollection {
   @thrift.AllowUnsafeRequiredFieldQualifier
-  1: required map<i32, map<i32, MMLruObject>> pools;
+  1: required map<MemoryDescriptorObject, MMLruObject> containers;
 }
 
 struct MM2QConfig {
@@ -134,7 +149,7 @@ struct MM2QObject {
 
 struct MM2QCollection {
   @thrift.AllowUnsafeRequiredFieldQualifier
-  1: required map<i32, map<i32, MM2QObject>> pools;
+  1: required map<MemoryDescriptorObject, MM2QObject> containers;
 }
 
 struct MMTinyLFUConfig {
@@ -169,7 +184,7 @@ struct MMTinyLFUObject {
 
 struct MMTinyLFUCollection {
   @thrift.AllowUnsafeRequiredFieldQualifier
-  1: required map<i32, map<i32, MMTinyLFUObject>> pools;
+  1: required map<MemoryDescriptorObject, MMTinyLFUObject> containers;
 }
 
 struct ChainedHashTableObject {

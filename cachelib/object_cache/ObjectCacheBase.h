@@ -42,6 +42,16 @@ class ObjectCacheBase : public CacheBase {
     return l1Cache_->getPool(poolId);
   }
 
+  // Get the reference to a memory pool in a given memory tier
+  const MemoryPool& getPoolByTid(PoolId poolId, TierId tid) const override {
+    return l1Cache_->getPoolByTid(poolId, tid);
+  }
+
+  // Get allocation class stats for a (tier, pool, class)
+  ACStats getACStats(TierId tid, PoolId poolId, ClassId classId) const override {
+    return l1Cache_->getACStats(tid, poolId, classId);
+  }
+
   // Get Pool specific stats (regular pools). This includes stats from the
   // Memory Pool and also the cache.
   //

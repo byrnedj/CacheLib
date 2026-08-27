@@ -335,9 +335,9 @@ class SlabAllocator {
   }
 
   template <typename PtrType, typename CompressedPtrType>
-  PtrCompressor<PtrType, SlabAllocator, CompressedPtrType> createPtrCompressor()
+  SingleTierPtrCompressor<PtrType, SlabAllocator, CompressedPtrType> createSingleTierPtrCompressor()
       const {
-    return PtrCompressor<PtrType, SlabAllocator, CompressedPtrType>(*this);
+    return SingleTierPtrCompressor<PtrType, SlabAllocator, CompressedPtrType>(*this);
   }
 
   static constexpr uint32_t getMinAllocSize() noexcept {
@@ -378,6 +378,17 @@ class SlabAllocator {
     return {slabMemoryStart_, memorySize_ - (slabStart - memStart)};
   }
 
+  // returns starting address of memory we own.
+  const Slab* getSlabMemoryBegin() const noexcept {
+    return reinterpret_cast<Slab*>(memoryStart_);
+  }
+
+  // returns first byte after the end of memory region we own.
+  const Slab* getSlabMemoryEnd() const noexcept {
+    return reinterpret_cast<Slab*>(reinterpret_cast<uint8_t*>(memoryStart_) +
+                                   memorySize_);
+  }
+
  private:
   // null Slab* presenttation. With 4M Slab size, a valid slab index would never
   // reach 2^16 - 1;
@@ -397,12 +408,6 @@ class SlabAllocator {
 
   // Logs whether slab ASAN poisoning is active. No-op in non-ASAN builds.
   void logAsanPoisoningStatus() const;
-
-  // returns first byte after the end of memory region we own.
-  const Slab* getSlabMemoryEnd() const noexcept {
-    return reinterpret_cast<Slab*>(reinterpret_cast<uint8_t*>(memoryStart_) +
-                                   memorySize_);
-  }
 
   // returns true if we have slabbed all the memory that is available to us.
   // false otherwise.
