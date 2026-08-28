@@ -152,6 +152,8 @@ class PoolOptimizeStrategyTest;
 class NvmAdmissionPolicyTest;
 
 class CacheAllocatorTestWrapper;
+template <typename AllocatorT>
+class SlabFifoAllocatorTest;
 class PersistenceCache;
 } // namespace tests
 
@@ -193,6 +195,10 @@ constexpr bool kMMNeedsCandidateConfirmation =
 template <typename C>
 constexpr bool kMMNeedsMembershipRestore =
     requires { requires C::kNeedsMembershipRestore; };
+// containers that evict whole slabs through the allocator's slab release
+// (see MMSlabFifo); writers of an item in a slab under release get a copy
+template <typename C>
+constexpr bool kMMHasSlabEviction = requires { requires C::kHasSlabEviction; };
 } // namespace detail
 
 template <typename CacheTrait>
@@ -865,6 +871,24 @@ class CacheAllocator : public CacheBase {
   // for MM containers that do not persist their membership: re-register
   // every item that is marked as being in a container (warm restart)
   void restoreMMContainerMembership();
+
+  // If the item's slab is being released by a background mover, replace the
+  // item by a copy in another slab and return the handle to the copy, so
+  // that the writer does not pin the slab under release. Otherwise returns
+  // the handle unchanged.
+  WriteHandle copyOnWriteIfSlabMoving(WriteHandle handle);
+
+  // Background eviction of a whole slab: releases the slab chosen by the
+  // container, moving its items to the next tier where possible and
+  // evicting the rest. Returns {evicted, moved}.
+  std::pair<size_t, size_t> releaseSlabForEviction(TierId tid,
+                                                   PoolId pid,
+                                                   ClassId cid,
+                                                   void* slab);
+
+  // slab based containers only: called once every allocation of a slab
+  // under release is freed and before the slab goes back to the pool
+  void prepareSlabForNextOwner(TierId tid, const SlabReleaseContext& ctx);
 
   // install a plan (classes per mover): pushes the assignments to the movers
   // and rebuilds the class -> movers table used by the foreground
@@ -2452,6 +2476,17 @@ class CacheAllocator : public CacheBase {
                                                  size_t evictionBatch,
                                                  size_t promotionBatch) {
     auto& mmContainer = getMMContainer(tid, pid, cid);
+    if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+      // whole slab eviction: release the container's victim slab
+      if (evictionBatch == 0) {
+        return {0, 0};
+      }
+      void* slab = mmContainer.slabToRelease();
+      if (slab == nullptr) {
+        return {0, 0};
+      }
+      return releaseSlabForEviction(tid, pid, cid, slab);
+    }
     uint32_t currItems = mmContainer.size();
     if (currItems < evictionBatch) {
       evictionBatch = currItems;
@@ -2974,6 +3009,8 @@ class CacheAllocator : public CacheBase {
   FRIEND_TEST(CachelibAdminCoreTest, WorkingSetAnalysisLoggingTest);
   template <typename AllocatorT>
   friend class facebook::cachelib::tests::BaseAllocatorTest;
+  template <typename AllocatorT>
+  friend class facebook::cachelib::tests::SlabFifoAllocatorTest;
   template <typename AllocatorT>
   friend class facebook::cachelib::tests::AllocatorHitStatsTest;
   template <typename AllocatorT>
@@ -4661,6 +4698,14 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
       (*stats_.evictionAttempts)[tid][pid][cid].inc();
 
       auto* toRecycle_ = itr.get();
+      if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+        // a slab based container hands out slots by their in-container bit;
+        // a chained item can never carry it, so this is a stale slot
+        if (toRecycle_->isChainedItem()) {
+          ++itr;
+          continue;
+        }
+      }
       auto* candidate_ =
           toRecycle_->isChainedItem()
               ? &toRecycle_->asChainedItem().getParentItem(compressor_)
@@ -5615,6 +5660,9 @@ CacheAllocator<CacheTrait>::findFastToWrite(typename Item::Key key) {
     return nullptr;
   }
 
+  if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+    handle = copyOnWriteIfSlabMoving(std::move(handle));
+  }
   invalidateNvm(*handle);
   return handle;
 }
@@ -5645,6 +5693,9 @@ CacheAllocator<CacheTrait>::findToWrite(typename Item::Key key) {
   auto handle = findImpl(key, AccessMode::kWrite);
   if (handle == nullptr) {
     return nullptr;
+  }
+  if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+    handle = copyOnWriteIfSlabMoving(std::move(handle));
   }
   invalidateNvm(*handle);
   return handle;
@@ -6103,8 +6154,31 @@ void CacheAllocator<CacheTrait>::createMMContainers(const PoolId pid,
             ? pool.getAllocationClass(static_cast<ClassId>(cid))
                   .getAllocsPerSlab()
             : 0);
+    // slab based containers need the class geometry
+    if constexpr (requires { config.allocSize; config.allocsPerSlab; }) {
+      config.allocSize = pool.getAllocSizes()[cid];
+      config.allocsPerSlab =
+          pool.getAllocationClass(static_cast<ClassId>(cid)).getAllocsPerSlab();
+    }
     for (TierId tid = 0; tid < getNumTiers(); tid++) {
       mmContainers_[tid][pid][cid].reset(new MMContainer(config, compressor_));
+      if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+        mmContainers_[tid][pid][cid]->setSlabValidator(
+            [this, tid, pid, cid](void* slab) -> std::string {
+              if (!allocator_[tid]->isMemoryInAllocator(slab)) {
+                return fmt::format("not in tier {} (tier of ptr: {})", tid,
+                                   isValidAllocMemoryAnyTier(slab)
+                                       ? static_cast<int>(getTierId(slab))
+                                       : -1);
+              }
+              const auto info = allocator_[tid]->getAllocInfo(slab);
+              if (info.poolId == pid && info.classId == static_cast<ClassId>(cid)) {
+                return {};
+              }
+              return fmt::format("owned by pool {} class {} (we are pool {} class {})",
+                                 info.poolId, info.classId, pid, cid);
+            });
+      }
     }
   }
 }
@@ -6414,6 +6488,7 @@ void CacheAllocator<CacheTrait>::releaseSlab(PoolId pid,
                       releaseContext.getClassId()));
     }
 
+    prepareSlabForNextOwner(0, releaseContext);
     allocator_[0]->completeSlabRelease(releaseContext);
     incReleaseStats();
   } catch (const exception::SlabReleaseAborted& e) {
@@ -6422,6 +6497,22 @@ void CacheAllocator<CacheTrait>::releaseSlab(PoolId pid,
         "Slab release aborted while releasing "
         "a slab in pool {} victim {} receiver {}. Original ex msg: {}",
         pid, static_cast<int>(victim), static_cast<int>(receiver), e.what()));
+  }
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::prepareSlabForNextOwner(
+    TierId tid, const SlabReleaseContext& ctx) {
+  if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
+    // Every allocation in the slab is freed and the slab stays marked for
+    // release until completeSlabRelease(), so nobody else touches it now.
+    // The class that picks it up next may carve it at a different size, and
+    // the slab walk of a slab based container must not mistake leftover item
+    // headers at foreign offsets for members: wipe it, and drop whatever the
+    // container still counts for it.
+    void* slab = const_cast<Slab*>(ctx.getSlab());
+    std::memset(slab, 0, Slab::kSize);
+    getMMContainer(tid, ctx.getPoolId(), ctx.getClassId()).slabDrained(slab);
   }
 }
 
@@ -7519,6 +7610,97 @@ void CacheAllocator<CacheTrait>::restoreMMContainerMembership() {
 }
 
 template <typename CacheTrait>
+typename CacheAllocator<CacheTrait>::WriteHandle
+CacheAllocator<CacheTrait>::copyOnWriteIfSlabMoving(WriteHandle handle) {
+  if constexpr (!detail::kMMHasSlabEviction<MMContainer>) {
+    return handle;
+  } else {
+    Item& item = *handle;
+    if (item.isChainedItem() || item.hasChainedItem()) {
+      return handle;
+    }
+    auto& mmContainer = getMMContainer(item);
+    if (!mmContainer.isSlabMoving(item)) {
+      return handle;
+    }
+    const auto tid = getTierId(item);
+    const auto pid = allocator_[tid]->getAllocInfo(item.getMemory()).poolId;
+    auto copy = allocateInternal(pid, item.getKey(), item.getSize(),
+                                 item.getCreationTime(), item.getExpiryTime(),
+                                 false /* fromBgThread */);
+    if (!copy) {
+      return handle;
+    }
+    std::memcpy(copy->getMemory(), item.getMemory(), item.getSize());
+    if (item.isNvmClean()) {
+      copy->markNvmClean();
+    }
+    // readers see the copy from now on; the original goes away with the
+    // slab release once our handle (and any other) is dropped
+    insertOrReplace(copy);
+    stats_.numCopyOnWrites.inc();
+    return copy;
+  }
+}
+
+template <typename CacheTrait>
+std::pair<size_t, size_t> CacheAllocator<CacheTrait>::releaseSlabForEviction(
+    TierId tid, PoolId pid, ClassId cid, void* slab) {
+  if constexpr (!detail::kMMHasSlabEviction<MMContainer>) {
+    return {0, 0};
+  } else {
+    auto& mmContainer = getMMContainer(tid, pid, cid);
+    size_t evicted = 0;
+    size_t moved = 0;
+    const bool lastTier = tid + 1 >= getNumTiers();
+    try {
+      auto ctx = allocator_[tid]->startSlabRelease(
+          pid, cid, Slab::kInvalidClassId, SlabReleaseMode::kRebalance, slab,
+          [this]() { return isFastShutdownTriggered(); });
+      if (!ctx.isReleased()) {
+        util::Throttler throttler(config_.throttleConfig);
+        for (auto alloc : ctx.getActiveAllocations()) {
+          Item& item = *static_cast<Item*>(alloc);
+          if (!markMovingForSlabRelease(ctx, alloc, throttler)) {
+            continue; // already freed
+          }
+          if (!lastTier && !item.isChainedItem() && !item.hasChainedItem() &&
+              !item.isExpired()) {
+            auto movedHdl = tryEvictToNextMemoryTier(item, true);
+            if (movedHdl) {
+              (*stats_.numWritebacks)[tid][pid][cid].inc();
+              wakeUpWaiters(item.getKey(), std::move(movedHdl));
+              removeFromMMContainer(item);
+              // the copy lives on in the next tier; only the memory goes
+              releaseBackToAllocator(item, RemoveContext::kNormal, true,
+                                     nullptr);
+              moved++;
+              continue;
+            }
+          }
+          evictForSlabRelease(item);
+          evicted++;
+        }
+        prepareSlabForNextOwner(tid, ctx);
+        allocator_[tid]->completeSlabRelease(ctx);
+      }
+      mmContainer.slabReleased(slab, true);
+      (*stats_.regularItemEvictions)[tid][pid][cid].add(evicted + moved);
+      stats_.numSlabsEvicted.inc();
+      return {evicted + moved, 0};
+    } catch (const exception::SlabReleaseAborted&) {
+      // shutting down; the slab stays with the class
+    } catch (const std::exception& e) {
+      // typically the pool rebalancer got to the same slab first
+      XLOGF_EVERY_MS(WARN, 1000, "slab eviction of {} failed: {}", slab,
+                     e.what());
+    }
+    mmContainer.slabReleased(slab, false);
+    return {evicted + moved, 0};
+  }
+}
+
+template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::assignBackgroundMoverMemory() {
   std::vector<std::vector<BackgroundMoverAssignment>> plan(
       backgroundMover_.size());
@@ -7865,6 +8047,8 @@ using Lru2QAllocator = CacheAllocator<Lru2QCacheTrait>;
 using SampledLruAllocator = CacheAllocator<SampledLruCacheTrait>;
 using SampledLru5BAllocator = CacheAllocator<SampledLru5BCacheTrait>;
 using SplitLruAllocator = CacheAllocator<SplitLruCacheTrait>;
+using SlabFifoAllocator = CacheAllocator<SlabFifoCacheTrait>;
+using SlabFifo5BAllocator = CacheAllocator<SlabFifo5BCacheTrait>;
 using SplitLru5BAllocator = CacheAllocator<SplitLru5BCacheTrait>;
 using Lru5B2QAllocator = CacheAllocator<Lru5B2QCacheTrait>;
 

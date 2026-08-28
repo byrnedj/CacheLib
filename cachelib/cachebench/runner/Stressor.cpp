@@ -218,6 +218,12 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
     } else if (cacheConfig.allocator == "SPLITLRU5B") {
       return std::make_unique<AsyncCacheStressor<SplitLru5BAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO") {
+      return std::make_unique<AsyncCacheStressor<SlabFifoAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO5B") {
+      return std::make_unique<AsyncCacheStressor<SlabFifo5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
     }
   } else if (stressorConfig.name == "cache_component") {
     return std::make_unique<CacheComponentStressor>(
@@ -247,6 +253,12 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
           cacheConfig, stressorConfig, std::move(generator));
     } else if (cacheConfig.allocator == "SPLITLRU5B") {
       return std::make_unique<ObjectCacheStressor<SplitLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO") {
+      return std::make_unique<ObjectCacheStressor<SlabFifoAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO5B") {
+      return std::make_unique<ObjectCacheStressor<SlabFifo5BAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
     }
     throw std::invalid_argument(fmt::format(
@@ -279,6 +291,12 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
           cacheConfig, stressorConfig, std::move(generator));
     } else if (cacheConfig.allocator == "SPLITLRU5B") {
       return std::make_unique<CacheStressor<SplitLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO") {
+      return std::make_unique<CacheStressor<SlabFifoAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLABFIFO5B") {
+      return std::make_unique<CacheStressor<SlabFifo5BAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
     }
   }

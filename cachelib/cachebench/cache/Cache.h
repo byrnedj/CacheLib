@@ -543,6 +543,15 @@ inline typename SplitLruAllocator::MMConfig makeMMConfig(
       config.splitLruSecondChance);
 }
 
+// slab fifo (the 4 and 5 byte pointer variants share the config type)
+template <>
+inline typename SlabFifoAllocator::MMConfig makeMMConfig(
+    CacheConfig const& config) {
+  return SlabFifoAllocator::MMConfig(
+      config.lruRefreshSec, config.lruUpdateOnWrite, config.lruUpdateOnRead,
+      config.slabFifoSecondChance, config.slabFifoSecondChanceFraction);
+}
+
 template <typename Allocator>
 uint64_t Cache<Allocator>::fetchNandWrites() const {
   size_t total = 0;
@@ -1542,6 +1551,8 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
 
   ret.backgroundMoverStats = cacheStats.moverStats;
   ret.numBackgroundEvictionWaits = cacheStats.numBackgroundEvictionWaits;
+  ret.numCopyOnWrites = cacheStats.numCopyOnWrites;
+  ret.numSlabsEvicted = cacheStats.numSlabsEvicted;
   ret.backgroundMoverClasses = cache_->getBackgroundMoverClassStats();
 
   ret.numCacheGets = cacheStats.numCacheGets;

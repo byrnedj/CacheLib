@@ -49,6 +49,8 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
   JSONSetVal(configJson, sampledLruSamplePoints);
   JSONSetVal(configJson, splitLruMigrationBatch);
   JSONSetVal(configJson, splitLruSecondChance);
+  JSONSetVal(configJson, slabFifoSecondChance);
+  JSONSetVal(configJson, slabFifoSecondChanceFraction);
   JSONSetVal(configJson, useCombinedLockForIterators);
   
   JSONSetVal(configJson, insertToFirstFreeTier);
@@ -208,7 +210,7 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
   // if you added new fields to the configuration, update the JSONSetVal
   // to make them available for the json configs and increment the size
   // below
-  checkCorrectSize<CacheConfig, 1216>();
+  checkCorrectSize<CacheConfig, 1224>();
 
   if (numPools != poolSizes.size()) {
     throw std::invalid_argument(fmt::format(

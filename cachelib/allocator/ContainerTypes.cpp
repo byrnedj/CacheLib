@@ -18,6 +18,7 @@
 #include "cachelib/allocator/MM2Q.h"
 #include "cachelib/allocator/MMLru.h"
 #include "cachelib/allocator/MMSampledLru.h"
+#include "cachelib/allocator/MMSlabFifo.h"
 #include "cachelib/allocator/MMSplitLru.h"
 #include "cachelib/allocator/MMTinyLFU.h"
 #include "cachelib/allocator/MMWTinyLFU.h"
@@ -30,6 +31,7 @@ const int MMTinyLFU::kId = 3;
 const int MMWTinyLFU::kId = 4;
 const int MMSampledLru::kId = 5;
 const int MMSplitLru::kId = 6;
+const int MMSlabFifo::kId = 7;
 
 // AccessType
 const int ChainedHashTable::kId = 1;

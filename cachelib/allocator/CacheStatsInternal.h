@@ -252,6 +252,12 @@ struct Stats {
   // and being marked (MMSampledLru)
   AtomicCounter evictFailStaleCandidate{0};
 
+  // writers that got a copy of an item in a slab under release
+  AtomicCounter numCopyOnWrites{0};
+
+  // slabs evicted as a whole by the background movers
+  AtomicCounter numSlabsEvicted{0};
+
   // Eviction failures due to parent cannot be removed from access container
   AtomicCounter evictFailParentAC{0};
 

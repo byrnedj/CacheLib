@@ -535,6 +535,12 @@ struct GlobalCacheStats {
   // sampled candidates dropped because they were removed after sampling
   uint64_t numEvictFailStaleCandidate{0};
 
+  // writers that got a copy of an item in a slab under release
+  uint64_t numCopyOnWrites{0};
+
+  // slabs evicted as a whole by the background movers
+  uint64_t numSlabsEvicted{0};
+
   // number of eviction failures
   uint64_t numEvictionFailureFromAccessContainer{0};
   uint64_t numEvictionFailureFromConcurrentFill{0};

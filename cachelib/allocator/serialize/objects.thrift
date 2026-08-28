@@ -231,6 +231,28 @@ struct MMSplitLruCollection {
   1: required map<MemoryDescriptorObject, MMSplitLruObject> containers;
 }
 
+struct MMSlabFifoConfig {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required i32 lruRefreshTime;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  2: required bool updateOnWrite;
+  3: bool updateOnRead = true;
+  4: bool secondChance = true;
+  5: double secondChanceFraction = 0.5;
+}
+
+// membership is rebuilt from the items on restart
+struct MMSlabFifoObject {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required MMSlabFifoConfig config;
+  2: i64 size = 0;
+}
+
+struct MMSlabFifoCollection {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required map<MemoryDescriptorObject, MMSlabFifoObject> containers;
+}
+
 struct MMTinyLFUCollection {
   @thrift.AllowUnsafeRequiredFieldQualifier
   1: required map<MemoryDescriptorObject, MMTinyLFUObject> containers;

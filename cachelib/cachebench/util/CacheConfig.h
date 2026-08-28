@@ -61,6 +61,12 @@ class CacheMonitorFactory {
   virtual std::unique_ptr<CacheMonitor> create(SplitLru5BAllocator&) {
     return nullptr;
   }
+  virtual std::unique_ptr<CacheMonitor> create(SlabFifoAllocator&) {
+    return nullptr;
+  }
+  virtual std::unique_ptr<CacheMonitor> create(SlabFifo5BAllocator&) {
+    return nullptr;
+  }
 };
 
 // Parse memory tiers configuration from JSON config
@@ -101,7 +107,8 @@ struct NavyArenaConfig : public JSONConfig {
 struct CacheConfig : public JSONConfig {
   // by default, lru allocator. LRU, LRU2Q, LRU5B, LRU5B2Q, SLRU (sampled
   // LRU, no container lock), SLRU5B, SPLITLRU (insert / eviction regions
-  // with separate locks), SPLITLRU5B
+  // with separate locks), SPLITLRU5B, SLABFIFO (slab granularity eviction),
+  // SLABFIFO5B
   std::string allocator{"LRU"};
 
   // if set, we will persist the cache across cachebench runs. The directory
@@ -143,6 +150,10 @@ struct CacheConfig : public JSONConfig {
   // split LRU params
   uint64_t splitLruMigrationBatch{64};
   bool splitLruSecondChance{true};
+
+  // slab fifo params: renew a slab once if accessed / live >= fraction
+  bool slabFifoSecondChance{true};
+  double slabFifoSecondChanceFraction{0.5};
 
   // LRU param
   uint64_t lruIpSpec{0};

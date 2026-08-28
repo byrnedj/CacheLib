@@ -19,6 +19,7 @@
 #include "cachelib/allocator/MM2Q.h"
 #include "cachelib/allocator/MMLru.h"
 #include "cachelib/allocator/MMSampledLru.h"
+#include "cachelib/allocator/MMSlabFifo.h"
 #include "cachelib/allocator/MMSplitLru.h"
 #include "cachelib/allocator/MMTinyLFU.h"
 #include "cachelib/allocator/MMWTinyLFU.h"
@@ -84,6 +85,20 @@ struct SampledLruCacheTrait {
 
 struct SampledLru5BCacheTrait {
   using MMType = MMSampledLru;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr5B;
+};
+
+struct SlabFifoCacheTrait {
+  using MMType = MMSlabFifo;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr4B;
+};
+
+struct SlabFifo5BCacheTrait {
+  using MMType = MMSlabFifo;
   using AccessType = ChainedHashTable;
   using AccessTypeLocks = ChainedHashTableBucketMutexes;
   using CompressedPtrType = CompressedPtr5B;

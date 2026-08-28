@@ -152,6 +152,8 @@ class Stats : public StatsBase {
   // per background mover thread stats (multi-tier background movers)
   std::vector<BackgroundMoverStats> backgroundMoverStats;
   uint64_t numBackgroundEvictionWaits{0};
+  uint64_t numCopyOnWrites{0};
+  uint64_t numSlabsEvicted{0};
   DramIteratorStats dramIteratorStats;
 
   uint64_t numEvictions{0};
@@ -607,6 +609,11 @@ class Stats : public StatsBase {
       out << fmt::format("Foreground Evictions Avoided By Waiting : {}",
                          numBackgroundEvictionWaits)
           << std::endl;
+      if (numSlabsEvicted > 0) {
+        out << fmt::format("Slabs Evicted : {}  Copy On Writes : {}",
+                           numSlabsEvicted, numCopyOnWrites)
+            << std::endl;
+      }
       out << fmt::format("Background Promoted Items : {}", totalBgPromoted)
           << std::endl;
     }

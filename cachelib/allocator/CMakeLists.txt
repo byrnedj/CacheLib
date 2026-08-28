@@ -45,6 +45,8 @@ add_library (cachelib_allocator
     CacheAllocatorLruCacheWithSpinBuckets.cpp
     CacheAllocatorSampledLruCache.cpp
     CacheAllocatorSampledLru5BCache.cpp
+    CacheAllocatorSlabFifoCache.cpp
+    CacheAllocatorSlabFifo5BCache.cpp
     CacheAllocatorSplitLruCache.cpp
     CacheAllocatorSplitLru5BCache.cpp
     CacheAllocatorTinyLFU5BCache.cpp
@@ -137,6 +139,8 @@ if (BUILD_TESTS)
   add_source_test (tests/MMLruTest.cpp)
   add_source_test (tests/MMSampledLruTest.cpp)
   add_source_test (tests/MMSplitLruTest.cpp)
+  add_source_test (tests/MMSlabFifoTest.cpp)
+  add_source_test (tests/SlabFifoAllocatorTest.cpp)
   add_source_test (tests/MMTinyLFUTest.cpp)
   add_source_test (tests/NvmCacheStateTest.cpp)
   add_source_test (tests/RefCountTest.cpp)

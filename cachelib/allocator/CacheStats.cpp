@@ -58,10 +58,10 @@ struct SizeVerify {};
 void Stats::populateGlobalCacheStats(GlobalCacheStats& ret) const {
 #ifndef SKIP_SIZE_VERIFY
 #ifdef __GLIBCXX__
-#define EXPECTED_SIZE 16976
+#define EXPECTED_SIZE 16992
 #endif
 #ifdef _LIBCPP_VERSION
-#define EXPECTED_SIZE 16976
+#define EXPECTED_SIZE 16992
 #endif
   SizeVerify<sizeof(Stats)> a = SizeVerify<EXPECTED_SIZE>{};
   std::ignore = a;
@@ -175,6 +175,8 @@ void Stats::populateGlobalCacheStats(GlobalCacheStats& ret) const {
 
   ret.numEvictionsFiltered = evictFiltered.get();
   ret.numEvictFailStaleCandidate = evictFailStaleCandidate.get();
+  ret.numCopyOnWrites = numCopyOnWrites.get();
+  ret.numSlabsEvicted = numSlabsEvicted.get();
   ret.numEvictionFailureFromAccessContainer = evictFailAC.get();
   ret.numEvictionFailureFromConcurrentFill = evictFailConcurrentFill.get();
   ret.numEvictionFailureFromConcurrentAccess = evictFailConcurrentAccess.get();
