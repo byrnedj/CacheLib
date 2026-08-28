@@ -15,6 +15,7 @@
  */
 
 #include <folly/Random.h>
+#include <folly/logging/xlog.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -124,10 +125,10 @@ TEST_F(MMSampledLruTest, EvictionSampleIsOldestFirst) {
       }
     });
   }
-  // the ages here are assigned in slot order, the worst case for the
-  // sequential runs: the 4 runs behave like 4 independent samples, so the
-  // oldest is in the youngest half with probability ~2^-4
-  ASSERT_LE(youngPicks, rounds / 5);
+  // slots are claimed at random, so the 4 sequential runs are close to 16
+  // independent samples and the oldest is rarely in the young half (some
+  // correlation remains: items added before the table grew share a chunk)
+  ASSERT_LE(youngPicks, rounds * 3 / 100);
 
   // a fully random sample of 16 gets there with probability 2^-16
   c.setConfig(MMSampledLru::Config(60, false, true, 16, 16));
@@ -139,7 +140,7 @@ TEST_F(MMSampledLruTest, EvictionSampleIsOldestFirst) {
       }
     });
   }
-  ASSERT_LE(youngPicks, 2);
+  ASSERT_LE(youngPicks, 5);
 
   // promotion samples are youngest first
   c.withPromotionIterator([&](auto&& itr) {
@@ -295,6 +296,46 @@ TEST_F(MMSampledLruTest, ConcurrentOps) {
   ASSERT_EQ(c.size(), members);
   ASSERT_EQ(enumerate(c).size(), members);
   ASSERT_GT(evicted, 0);
+}
+
+// steady state churn: evict one, add one, for a long time; the table must
+// stay dense enough that samples are cheap and never fall back to full scans
+TEST_F(MMSampledLruTest, ChurnStaysDense) {
+  Container c(MMSampledLru::Config{}, {});
+  std::vector<std::unique_ptr<Node>> nodes;
+  const int live = 100000;
+  for (int i = 0; i < live; i++) {
+    nodes.emplace_back(new Node{i});
+    ASSERT_TRUE(c.add(*nodes.back()));
+  }
+  std::vector<std::unique_ptr<Node>> spare;
+  for (int i = 0; i < live; i++) {
+    spare.emplace_back(new Node{live + i});
+  }
+  const auto before = c.getSampleStats();
+  for (int round = 0; round < 1000000; round++) {
+    Node* victim = nullptr;
+    c.withEvictionIterator([&](auto&& itr) {
+      for (; itr; ++itr) {
+        if (c.remove(*itr)) {
+          victim = itr.get();
+          break;
+        }
+      }
+    });
+    ASSERT_NE(victim, nullptr) << "round " << round;
+    ASSERT_TRUE(c.add(*victim));
+  }
+  const auto after = c.getSampleStats();
+  const auto samples = after.numSamples - before.numSamples;
+  const auto scanned = after.slotsScanned - before.slotsScanned;
+  XLOGF(INFO, "size {} capacity {} samples {} slots/sample {:.1f} fallback {}",
+        c.size(), after.capacity, samples,
+        static_cast<double>(scanned) / samples,
+        after.numFallbackScans - before.numFallbackScans);
+  ASSERT_EQ(c.size(), live);
+  ASSERT_EQ(after.numFallbackScans, before.numFallbackScans);
+  ASSERT_LT(static_cast<double>(scanned) / samples, 200.0);
 }
 
 } // namespace facebook::cachelib

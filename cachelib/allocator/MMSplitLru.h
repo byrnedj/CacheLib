@@ -19,9 +19,12 @@
 #include <folly/lang/Aligned.h>
 #include <folly/synchronization/DistributedMutex.h>
 
+#include <folly/portability/Asm.h>
+
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <vector>
 
 #include "cachelib/allocator/Cache.h"
 #include "cachelib/allocator/CacheStats.h"
@@ -40,14 +43,21 @@ namespace facebook::cachelib {
 // lock. Eviction candidates are taken from the tail of the eviction list
 // under the eviction lock. When the eviction list runs low, a batch of the
 // oldest items is migrated from the tail of the insert list to the head of
-// the eviction list (both locks, O(batch)); every item is migrated once in
-// its lifetime, right before it is considered for eviction.
+// the eviction list; every item is migrated once in its lifetime, right
+// before it is considered for eviction.
 //
 // An access never moves an item: recordAccess() only sets the accessed
 // flag (lock free). Accessed items reaching the tail of the eviction list
-// get a second chance: the evictor moves them back to the head of the
-// insert list instead of handing them out (CLOCK style), so the resulting
-// order approximates an LRU with a lock free hit path.
+// get a second chance: the evictor parks them on a promoted list (eviction
+// lock) instead of handing them out, and the next migration links them at
+// the head of the insert region (CLOCK style), so the resulting order
+// approximates an LRU with a lock free hit path.
+//
+// The two locks are never nested on the hot paths: a migration takes the
+// eviction lock (steal the promoted items), then the insert lock (re-insert
+// them, cut the batch off the tail), then the eviction lock again (link the
+// batch). Items in flight between the regions carry a transit flag
+// (kMMFlag2); removals that hit one retry until it lands.
 //
 // Explicit removals (deletes, replacements, slab release) find the item's
 // region through a flag in the item (kMMFlag0 = insert region) and only
@@ -62,7 +72,7 @@ class MMSplitLru {
   using SerializationConfigType = serialization::MMSplitLruConfig;
   using SerializationTypeContainer = serialization::MMSplitLruCollection;
 
-  enum LruType { Insert = 0, Evict, NumTypes };
+  enum LruType { Insert = 0, Evict, Promoted, NumTypes };
 
   struct Config {
     explicit Config(SerializationConfigType configState)
@@ -130,6 +140,7 @@ class MMSplitLru {
         : compressor_(std::move(compressor)),
           insertList_(compressor_),
           evictList_(compressor_),
+          promotedList_(compressor_),
           config_(std::move(c)) {
       lruRefreshTime_ = config_.lruRefreshTime;
     }
@@ -167,7 +178,7 @@ class MMSplitLru {
       }
 
      private:
-      enum class Phase { kEvict, kInsert, kDone };
+      enum class Phase { kEvict, kPromoted, kInsert, kDone };
       friend Container<T, HookPtr>;
 
       Iterator(Container* container,
@@ -183,8 +194,8 @@ class MMSplitLru {
         settle();
       }
 
-      // skips (and gives a second chance to) accessed items and crosses
-      // from the eviction region into the insert region
+      // skips (and gives a second chance to) accessed items and, for the
+      // full enumeration, crosses into the promoted and insert regions
       void settle() noexcept {
         while (true) {
           if (phase_ == Phase::kEvict) {
@@ -198,6 +209,14 @@ class MMSplitLru {
             }
             if (!includeInsert_) {
               phase_ = Phase::kDone;
+              return;
+            }
+            phase_ = Phase::kPromoted;
+            cur_ = container_->promotedList_.rbegin();
+            continue;
+          }
+          if (phase_ == Phase::kPromoted) {
+            if (cur_) {
               return;
             }
             phase_ = Phase::kInsert;
@@ -274,6 +293,11 @@ class MMSplitLru {
     template <typename F>
     void withEvictionIterator(F&& fun);
 
+    // moves a batch of the oldest insert region items to the eviction
+    // region and re-inserts the items that got a second chance. Takes the
+    // locks one after the other, never nested.
+    void migrate() noexcept;
+
     // runs fun with an iterator over the insert region from its head
     // (youngest first) under the insert lock
     template <typename F>
@@ -298,7 +322,10 @@ class MMSplitLru {
     MMContainerStat getStats() const noexcept;
 
     static LruType getLruType(const T& node) noexcept {
-      return node.template isFlagSet<RefFlags::kMMFlag0>() ? LruType::Insert
+      if (node.template isFlagSet<RefFlags::kMMFlag0>()) {
+        return LruType::Insert;
+      }
+      return node.template isFlagSet<RefFlags::kMMFlag2>() ? LruType::Promoted
                                                            : LruType::Evict;
     }
 
@@ -327,13 +354,29 @@ class MMSplitLru {
     static bool isAccessed(const T& node) noexcept {
       return node.template isFlagSet<RefFlags::kMMFlag1>();
     }
+    // set while a node is between regions (promoted or being migrated)
+    static bool isInTransit(const T& node) noexcept {
+      return node.template isFlagSet<RefFlags::kMMFlag2>();
+    }
+    static void markInTransit(T& node) noexcept {
+      node.template setFlag<RefFlags::kMMFlag2>();
+    }
+    static void unmarkInTransit(T& node) noexcept {
+      node.template unSetFlag<RefFlags::kMMFlag2>();
+    }
 
+    // eviction lock held: whether a transit node is on the promoted list
+    // (as opposed to being carried by a migration)
+    bool isPromotedLocked(const T& node) const noexcept {
+      // a node on the promoted list has neighbours or is its head/tail
+      return promotedList_.getHead() == &node ||
+             promotedList_.getTail() == &node ||
+             (node.*HookPtr).getPrev(compressor_) != nullptr;
+    }
     // insert lock held
     void addNodeLocked(T& node, Time currTime) noexcept;
-    // eviction lock held: moves up to migrationBatch items from the tail of
-    // the insert region to the head of the eviction region
-    void migrateLocked() noexcept;
-    // eviction lock held: moves an accessed node back to the insert region
+    // eviction lock held: parks an accessed node on the promoted list; the
+    // next migration re-inserts it at the head of the insert region
     void giveSecondChanceLocked(T& node) noexcept;
     // both locks held
     EvictionAgeStat getEvictionAgeStatLocked(uint64_t projectedLength) const
@@ -345,6 +388,11 @@ class MMSplitLru {
     const PtrCompressor compressor_{};
     List insertList_{};
     List evictList_{};
+    // accessed items taken off the eviction tail, waiting to be re-inserted
+    // (eviction lock)
+    List promotedList_{};
+    // set while a thread runs migrate()
+    std::atomic_flag migrating_ = ATOMIC_FLAG_INIT;
     std::atomic<uint32_t> lruRefreshTime_{60};
     Config config_{};
   };
@@ -357,6 +405,7 @@ MMSplitLru::Container<T, HookPtr>::Container(
     : compressor_(std::move(compressor)),
       insertList_(*object.insertList(), compressor_),
       evictList_(*object.evictList(), compressor_),
+      promotedList_(*object.promotedList(), compressor_),
       config_(*object.config()) {
   lruRefreshTime_ = config_.lruRefreshTime;
 }
@@ -430,6 +479,33 @@ bool MMSplitLru::Container<T, HookPtr>::remove(T& node) noexcept {
     if (!node.isInMMContainer()) {
       return false;
     }
+    if (isInTransit(node)) {
+      // between regions (a few instructions of the migration, or parked
+      // on the promoted list under the eviction lock): try the eviction
+      // lock, where promoted nodes can be removed, and otherwise retry
+      auto res = evictMutex_->lock_combine([this, &node]() -> int {
+        if (!node.isInMMContainer()) {
+          return 0;
+        }
+        if (!isInTransit(node) || isInsertRegion(node)) {
+          return -1;
+        }
+        // a promoted node is on the promoted list; a node being migrated
+        // is on nobody's list and has to be waited for
+        if (!isPromotedLocked(node)) {
+          return -1;
+        }
+        promotedList_.remove(node);
+        unmarkInTransit(node);
+        node.unmarkInMMContainer();
+        return 1;
+      });
+      if (res >= 0) {
+        return res == 1;
+      }
+      folly::asm_volatile_pause();
+      continue;
+    }
     if (isInsertRegion(node)) {
       // the region flag only changes under the insert lock, so once we hold
       // it the node is either still in the insert region or gone
@@ -437,8 +513,8 @@ bool MMSplitLru::Container<T, HookPtr>::remove(T& node) noexcept {
         if (!node.isInMMContainer()) {
           return 0;
         }
-        if (!isInsertRegion(node)) {
-          return -1; // migrated in the meantime, retry on the other region
+        if (!isInsertRegion(node) || isInTransit(node)) {
+          return -1; // migrated in the meantime, retry
         }
         insertList_.remove(node);
         unmarkInsertRegion(node);
@@ -453,8 +529,8 @@ bool MMSplitLru::Container<T, HookPtr>::remove(T& node) noexcept {
         if (!node.isInMMContainer()) {
           return 0;
         }
-        if (isInsertRegion(node)) {
-          return -1; // got a second chance in the meantime, retry
+        if (isInsertRegion(node) || isInTransit(node)) {
+          return -1; // moved in the meantime, retry
         }
         evictList_.remove(node);
         node.unmarkInMMContainer();
@@ -476,6 +552,9 @@ void MMSplitLru::Container<T, HookPtr>::remove(Iterator& it) noexcept {
     // only reachable through a LockedIterator, which holds both locks
     insertList_.remove(node);
     unmarkInsertRegion(node);
+  } else if (isInTransit(node)) {
+    promotedList_.remove(node);
+    unmarkInTransit(node);
   } else {
     evictList_.remove(node);
   }
@@ -497,6 +576,13 @@ bool MMSplitLru::Container<T, HookPtr>::replace(T& oldNode,
     insertList_.replace(oldNode, newNode);
     markInsertRegion(newNode);
     unmarkInsertRegion(oldNode);
+  } else if (isInTransit(oldNode)) {
+    if (!isPromotedLocked(oldNode)) {
+      return false; // being migrated right now
+    }
+    promotedList_.replace(oldNode, newNode);
+    markInTransit(newNode);
+    unmarkInTransit(oldNode);
   } else {
     evictList_.replace(oldNode, newNode);
     unmarkInsertRegion(newNode);
@@ -513,16 +599,49 @@ bool MMSplitLru::Container<T, HookPtr>::replace(T& oldNode,
 }
 
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
-void MMSplitLru::Container<T, HookPtr>::migrateLocked() noexcept {
-  insertMutex_->lock_combine([this]() {
+void MMSplitLru::Container<T, HookPtr>::migrate() noexcept {
+  const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
+  // 1. take the promoted items off their list (eviction lock). They stay in
+  //    transit until they are back in the insert region.
+  std::vector<T*> promoted;
+  evictMutex_->lock_combine([this, &promoted]() {
+    promoted.reserve(promotedList_.size());
+    while (T* node = promotedList_.getTail()) {
+      promotedList_.remove(*node);
+      promoted.push_back(node);
+    }
+  });
+  // 2. re-insert them (oldest first, so the most recently promoted ends up
+  //    at the head) and cut the batch off the tail (insert lock)
+  std::vector<T*> batch;
+  batch.reserve(config_.migrationBatch);
+  insertMutex_->lock_combine([this, &promoted, &batch, currTime]() {
+    for (T* node : promoted) {
+      setUpdateTime(*node, currTime);
+      insertList_.linkAtHead(*node);
+      markInsertRegion(*node);
+      unmarkInTransit(*node);
+    }
     for (uint32_t i = 0; i < config_.migrationBatch; i++) {
       T* node = insertList_.getTail();
       if (node == nullptr) {
-        return;
+        break;
       }
+      markInTransit(*node);
       insertList_.remove(*node);
       unmarkInsertRegion(*node);
+      batch.push_back(node);
+    }
+  });
+  if (batch.empty()) {
+    return;
+  }
+  // 3. link the batch, oldest first, at the head of the eviction region
+  //    (eviction lock); the nodes are warm now
+  evictMutex_->lock_combine([this, &batch]() {
+    for (T* node : batch) {
       evictList_.linkAtHead(*node);
+      unmarkInTransit(*node);
     }
   });
 }
@@ -530,14 +649,10 @@ void MMSplitLru::Container<T, HookPtr>::migrateLocked() noexcept {
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
 void MMSplitLru::Container<T, HookPtr>::giveSecondChanceLocked(
     T& node) noexcept {
-  const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
   evictList_.remove(node);
-  insertMutex_->lock_combine([this, &node, currTime]() {
-    unmarkAccessed(node);
-    setUpdateTime(node, currTime);
-    insertList_.linkAtHead(node);
-    markInsertRegion(node);
-  });
+  unmarkAccessed(node);
+  markInTransit(node);
+  promotedList_.linkAtHead(node);
 }
 
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
@@ -555,10 +670,19 @@ MMSplitLru::Container<T, HookPtr>::getEvictionIterator() const noexcept {
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
 template <typename F>
 void MMSplitLru::Container<T, HookPtr>::withEvictionIterator(F&& fun) {
-  LockHolder evictLock(*evictMutex_);
-  if (evictList_.size() < config_.migrationBatch && insertList_.size() > 0) {
-    migrateLocked();
+  // refill the eviction list when it runs low, or re-insert the promoted
+  // items once a batch of them has piled up. One migration at a time: the
+  // others just go ahead with what the eviction list holds.
+  const auto [evicting, promoted] = evictMutex_->lock_combine([this]() {
+    return std::make_pair(evictList_.size(), promotedList_.size());
+  });
+  if ((evicting < config_.migrationBatch ||
+       promoted >= config_.migrationBatch) &&
+      !migrating_.test_and_set(std::memory_order_acquire)) {
+    migrate();
+    migrating_.clear(std::memory_order_release);
   }
+  LockHolder evictLock(*evictMutex_);
   Iterator it{this, evictList_.rbegin(), Iterator::Phase::kEvict,
               false /* includeInsert */, config_.secondChance};
   fun(std::move(it));
@@ -609,7 +733,8 @@ size_t MMSplitLru::Container<T, HookPtr>::insertRegionSize() const noexcept {
 
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
 size_t MMSplitLru::Container<T, HookPtr>::evictRegionSize() const noexcept {
-  return evictMutex_->lock_combine([this]() { return evictList_.size(); });
+  return evictMutex_->lock_combine(
+      [this]() { return evictList_.size() + promotedList_.size(); });
 }
 
 template <typename T, MMSplitLru::Hook<T> T::* HookPtr>
@@ -617,7 +742,8 @@ EvictionAgeStat MMSplitLru::Container<T, HookPtr>::getEvictionAgeStatLocked(
     uint64_t projectedLength) const noexcept {
   EvictionAgeStat stat{};
   const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
-  stat.warmQueueStat.size = insertList_.size() + evictList_.size();
+  stat.warmQueueStat.size =
+      insertList_.size() + evictList_.size() + promotedList_.size();
   const T* oldest = evictList_.getTail() ? evictList_.getTail()
                                          : insertList_.getTail();
   stat.warmQueueStat.oldestElementAge =
@@ -668,6 +794,7 @@ serialization::MMSplitLruObject MMSplitLru::Container<T, HookPtr>::saveState()
   *object.config() = configObject;
   *object.insertList() = insertList_.saveState();
   *object.evictList() = evictList_.saveState();
+  *object.promotedList() = promotedList_.saveState();
   return object;
 }
 
@@ -677,7 +804,7 @@ MMContainerStat MMSplitLru::Container<T, HookPtr>::getStats() const noexcept {
   LockHolder insertLock(*insertMutex_);
   const T* oldest = evictList_.getTail() ? evictList_.getTail()
                                          : insertList_.getTail();
-  return {insertList_.size() + evictList_.size(),
+  return {insertList_.size() + evictList_.size() + promotedList_.size(),
           oldest ? getUpdateTime(*oldest) : 0,
           lruRefreshTime_.load(std::memory_order_relaxed),
           0,

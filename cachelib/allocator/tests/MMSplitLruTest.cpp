@@ -126,13 +126,25 @@ TEST_F(MMSplitLruTest, SecondChance) {
     c.remove(itr);
     ASSERT_EQ(itr->getId(), 3);
   });
-  ASSERT_EQ(c.getLruType(*nodes[0]), MMSplitLru::LruType::Insert);
-  ASSERT_EQ(c.getLruType(*nodes[1]), MMSplitLru::LruType::Insert);
+  // they are parked on the promoted list until the next migration
+  ASSERT_EQ(c.getLruType(*nodes[0]), MMSplitLru::LruType::Promoted);
+  ASSERT_EQ(c.getLruType(*nodes[1]), MMSplitLru::LruType::Promoted);
   ASSERT_TRUE(nodes[0]->isInMMContainer());
-  ASSERT_EQ(c.insertRegionSize(), 2);
-  ASSERT_EQ(c.evictRegionSize(), 5);
+  ASSERT_EQ(c.insertRegionSize(), 0);
+  ASSERT_EQ(c.evictRegionSize(), 7);
   // ...and are now the youngest: 0 was moved first, then 1
   ASSERT_EQ(enumerate(c), (std::vector<int>{3, 4, 5, 6, 7, 0, 1}));
+  // a promoted node can be removed and replaced
+  Node replacement{100};
+  ASSERT_TRUE(c.replace(*nodes[1], replacement));
+  ASSERT_EQ(c.getLruType(replacement), MMSplitLru::LruType::Promoted);
+  ASSERT_TRUE(c.remove(replacement));
+  ASSERT_EQ(enumerate(c), (std::vector<int>{3, 4, 5, 6, 7, 0}));
+  // the migration re-inserts the promoted node at the head of the insert
+  // region and refills the eviction region from there
+  c.migrate();
+  ASSERT_EQ(c.getLruType(*nodes[0]), MMSplitLru::LruType::Evict);
+  ASSERT_EQ(enumerate(c), (std::vector<int>{3, 4, 5, 6, 7, 0}));
 
   // without second chance accessed items are evicted like any other
   MMSplitLru::Config fifo(60, false, true, 8, false);

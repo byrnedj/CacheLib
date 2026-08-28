@@ -222,6 +222,8 @@ struct MMSplitLruObject {
   2: required DListObject insertList;
   @thrift.AllowUnsafeRequiredFieldQualifier
   3: required DListObject evictList;
+  // accessed items waiting to be re-inserted
+  4: DListObject promotedList;
 }
 
 struct MMSplitLruCollection {

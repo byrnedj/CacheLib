@@ -51,6 +51,10 @@ namespace facebook::cachelib {
 // per sample, at the price of some age correlation between neighbours (slots
 // that were filled at the same time); the number of points is configurable.
 //
+// Slots are claimed at random positions and the table doubles when it gets
+// 3/4 full, so the members (and the free slots) are spread uniformly and
+// the ages of neighbouring slots are not correlated.
+//
 // Because there is no lock, a candidate handed out by the iterator may have
 // been removed (and its memory freed or reused) by the time the caller marks
 // it. Callers must confirm a candidate after marking it exclusive with
@@ -151,10 +155,11 @@ class MMSampledLru {
     using RefFlags = typename T::Flags;
     using Slot = std::atomic<T*>;
 
-    static constexpr uint32_t kChunkBits = 16;
-    static constexpr uint32_t kChunkSize = 1u << kChunkBits;
-    static constexpr uint32_t kChunkMask = kChunkSize - 1;
-    static constexpr uint32_t kMaxChunks = 4096;
+    // chunk k holds kBaseChunkSize << k slots, so that the capacity doubles
+    // on every growth and the table stays between 3/8 and 3/4 full
+    static constexpr uint32_t kBaseChunkBits = 12;
+    static constexpr uint32_t kBaseChunkSize = 1u << kBaseChunkBits;
+    static constexpr uint32_t kMaxChunks = 20;
     static constexpr uint32_t kNoSlot = Hook<T>::kNoSlot;
 
    public:
@@ -290,7 +295,27 @@ class MMSampledLru {
 
     bool isEmpty() const noexcept { return size() == 0; }
     size_t size() const noexcept {
-      return size_->load(std::memory_order_relaxed);
+      size_t total = 0;
+      const auto n = numChunks_.load(std::memory_order_acquire);
+      for (uint32_t k = 0; k < n; k++) {
+        total += chunkSize_[k]->load(std::memory_order_relaxed);
+      }
+      return total;
+    }
+
+    // sampling statistics, for tuning
+    struct SampleStats {
+      uint64_t capacity{0};
+      uint64_t numSamples{0};
+      uint64_t numFallbackScans{0};
+      uint64_t slotsScanned{0};
+      uint64_t membersFound{0};
+    };
+    SampleStats getSampleStats() const noexcept {
+      return {capacity(), numSamples_->load(std::memory_order_relaxed),
+              numFallbackScans_->load(std::memory_order_relaxed),
+              slotsScanned_->load(std::memory_order_relaxed),
+              membersFound_->load(std::memory_order_relaxed)};
     }
 
     // estimated from a sample
@@ -321,12 +346,20 @@ class MMSampledLru {
       return node.template isFlagSet<RefFlags::kMMFlag1>();
     }
 
+    static constexpr uint32_t capacityForChunks(uint32_t n) noexcept {
+      return n == 0 ? 0 : (kBaseChunkSize << n) - kBaseChunkSize;
+    }
+    static uint32_t chunkOf(uint32_t idx) noexcept {
+      return 31 - __builtin_clz((idx >> kBaseChunkBits) + 1);
+    }
     uint32_t capacity() const noexcept {
-      return numChunks_.load(std::memory_order_acquire) << kChunkBits;
+      return capacityForChunks(numChunks_.load(std::memory_order_acquire));
     }
     Slot& slotAt(uint32_t idx) const noexcept {
-      return chunks_[idx >> kChunkBits].load(std::memory_order_acquire)
-          [idx & kChunkMask];
+      // chunk k covers [kBaseChunkSize * (2^k - 1), kBaseChunkSize * (2^(k+1) - 1))
+      const uint32_t k = chunkOf(idx);
+      const uint32_t offset = idx - capacityForChunks(k);
+      return chunks_[k].load(std::memory_order_acquire)[offset];
     }
     // makes sure the table is at most 3/4 full after one more member
     void ensureCapacity();
@@ -346,10 +379,16 @@ class MMSampledLru {
 
     // member table
     std::array<std::atomic<Slot*>, kMaxChunks> chunks_{};
+    // members per chunk; the sample points are drawn in proportion to them
+    // so that older, denser chunks are not under-sampled after a growth
+    std::array<folly::cacheline_aligned<std::atomic<int64_t>>, kMaxChunks>
+        chunkSize_{};
     std::atomic<uint32_t> numChunks_{0};
     std::mutex growMutex_;
-    folly::cacheline_aligned<std::atomic<uint32_t>> cursor_{};
-    folly::cacheline_aligned<std::atomic<size_t>> size_{};
+    mutable folly::cacheline_aligned<std::atomic<uint64_t>> numSamples_{};
+    mutable folly::cacheline_aligned<std::atomic<uint64_t>> numFallbackScans_{};
+    mutable folly::cacheline_aligned<std::atomic<uint64_t>> slotsScanned_{};
+    mutable folly::cacheline_aligned<std::atomic<uint64_t>> membersFound_{};
   };
 };
 
@@ -363,7 +402,7 @@ MMSampledLru::Container<T, HookPtr>::Container(
 
 template <typename T, MMSampledLru::Hook<T> T::* HookPtr>
 void MMSampledLru::Container<T, HookPtr>::ensureCapacity() {
-  const auto needed = size_->load(std::memory_order_relaxed) + 1;
+  const auto needed = size() + 1;
   if (needed * 4 <= static_cast<size_t>(capacity()) * 3) {
     return;
   }
@@ -373,7 +412,8 @@ void MMSampledLru::Container<T, HookPtr>::ensureCapacity() {
     if (n >= kMaxChunks) {
       throw std::runtime_error("MMSampledLru: member table is full");
     }
-    chunks_[n].store(new Slot[kChunkSize](), std::memory_order_release);
+    chunks_[n].store(new Slot[kBaseChunkSize << n](),
+                     std::memory_order_release);
     numChunks_.store(n + 1, std::memory_order_release);
   }
 }
@@ -383,10 +423,11 @@ uint32_t MMSampledLru::Container<T, HookPtr>::claimSlot(T& node) {
   while (true) {
     ensureCapacity();
     const auto cap = capacity();
-    // at most 3/4 of the slots are used, a free one is close
-    for (uint32_t tries = 0; tries < cap; tries++) {
-      const auto idx =
-          cursor_->fetch_add(1, std::memory_order_relaxed) % cap;
+    // random slots keep the free space (and the ages of neighbouring
+    // members) spread uniformly over the table; at most 3/4 of the slots
+    // are used so a few tries are enough
+    for (uint32_t tries = 0; tries < 64; tries++) {
+      const auto idx = folly::Random::rand32(cap);
       T* expected = nullptr;
       if (slotAt(idx).compare_exchange_strong(expected, &node,
                                               std::memory_order_acq_rel)) {
@@ -407,7 +448,7 @@ bool MMSampledLru::Container<T, HookPtr>::add(T& node) noexcept {
   setUpdateTime(node, currTime);
   unmarkAccessed(node);
   node.markInMMContainer();
-  size_->fetch_add(1, std::memory_order_relaxed);
+  chunkSize_[chunkOf(idx)]->fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -416,7 +457,7 @@ void MMSampledLru::Container<T, HookPtr>::restoreMember(T& node) noexcept {
   XDCHECK(node.isInMMContainer());
   const auto idx = claimSlot(node);
   (node.*HookPtr).setSlot(idx);
-  size_->fetch_add(1, std::memory_order_relaxed);
+  chunkSize_[chunkOf(idx)]->fetch_add(1, std::memory_order_relaxed);
 }
 
 template <typename T, MMSampledLru::Hook<T> T::* HookPtr>
@@ -432,7 +473,7 @@ bool MMSampledLru::Container<T, HookPtr>::remove(T& node) noexcept {
   }
   node.unmarkInMMContainer();
   (node.*HookPtr).setSlot(kNoSlot);
-  size_->fetch_sub(1, std::memory_order_relaxed);
+  chunkSize_[chunkOf(idx)]->fetch_sub(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -507,18 +548,37 @@ std::vector<T*> MMSampledLru::Container<T, HookPtr>::sample(
   }
   samplePoints = std::clamp<uint32_t>(samplePoints, 1, sampleSize);
   const uint32_t runLength = (sampleSize + samplePoints - 1) / samplePoints;
-  // slots are claimed by a rotating cursor, so until it has wrapped around
-  // the members live in the prefix [0, cursor); sample from there
-  const auto claimed = cursor_->load(std::memory_order_relaxed);
-  const uint32_t range =
-      claimed >= cap ? cap : std::max<uint32_t>(1, static_cast<uint32_t>(claimed));
-  // do not scan the whole table for a handful of members when it is sparse
+  const uint32_t range = cap;
+  // the table is at least 3/8 full once it has grown; bound the scan for
+  // the small, sparse tables
   const uint32_t maxScan = std::min<uint32_t>(range, std::max<uint32_t>(
                                                          runLength * 8, 256));
+  // pick the point's chunk in proportion to its members: right after a
+  // growth the new chunk covers half the slots but holds few (young) items
+  const auto numChunks = numChunks_.load(std::memory_order_acquire);
+  std::array<int64_t, kMaxChunks> cumulative{};
+  int64_t members = 0;
+  for (uint32_t k = 0; k < numChunks; k++) {
+    members += std::max<int64_t>(0, chunkSize_[k]->load(std::memory_order_relaxed));
+    cumulative[k] = members;
+  }
+  auto randomPoint = [&]() -> uint32_t {
+    if (members <= 0) {
+      return folly::Random::rand32(range);
+    }
+    const auto r = static_cast<int64_t>(folly::Random::rand64(members));
+    uint32_t k = 0;
+    while (k + 1 < numChunks && cumulative[k] <= r) {
+      k++;
+    }
+    return capacityForChunks(k) + folly::Random::rand32(kBaseChunkSize << k);
+  };
   nodes.reserve(sampleSize);
+  uint64_t totalScanned = 0;
   auto scanFrom = [&](uint32_t idx, uint32_t limit, uint32_t want) {
     uint32_t found = 0;
-    for (uint32_t scanned = 0; scanned < limit && found < want;
+    uint32_t scanned = 0;
+    for (; scanned < limit && found < want;
          scanned++, idx = (idx + 1 == range ? 0 : idx + 1)) {
       T* node = slotAt(idx).load(std::memory_order_acquire);
       if (node == nullptr) {
@@ -529,14 +589,19 @@ std::vector<T*> MMSampledLru::Container<T, HookPtr>::sample(
       nodes.push_back(node);
       found++;
     }
+    totalScanned += scanned;
   };
   for (uint32_t p = 0; p < samplePoints && nodes.size() < sampleSize; p++) {
-    scanFrom(folly::Random::rand32(range), maxScan, runLength);
+    scanFrom(randomPoint(), maxScan, runLength);
   }
   if (nodes.empty() && size() > 0) {
     // very sparse table: scan it all from a random point
+    numFallbackScans_->fetch_add(1, std::memory_order_relaxed);
     scanFrom(folly::Random::rand32(range), range, sampleSize);
   }
+  numSamples_->fetch_add(1, std::memory_order_relaxed);
+  slotsScanned_->fetch_add(totalScanned, std::memory_order_relaxed);
+  membersFound_->fetch_add(nodes.size(), std::memory_order_relaxed);
   // the runs may overlap
   std::sort(nodes.begin(), nodes.end());
   nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
