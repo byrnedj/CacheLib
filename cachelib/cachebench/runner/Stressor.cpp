@@ -206,6 +206,18 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
     } else if (cacheConfig.allocator == "LRU5B2Q") {
       return std::make_unique<AsyncCacheStressor<Lru5B2QAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU") {
+      return std::make_unique<AsyncCacheStressor<SampledLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU5B") {
+      return std::make_unique<AsyncCacheStressor<SampledLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU") {
+      return std::make_unique<AsyncCacheStressor<SplitLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU5B") {
+      return std::make_unique<AsyncCacheStressor<SplitLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
     }
   } else if (stressorConfig.name == "cache_component") {
     return std::make_unique<CacheComponentStressor>(
@@ -223,6 +235,18 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
           cacheConfig, stressorConfig, std::move(generator));
     } else if (cacheConfig.allocator == "LRU5B2Q") {
       return std::make_unique<ObjectCacheStressor<Lru5B2QAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU") {
+      return std::make_unique<ObjectCacheStressor<SampledLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU5B") {
+      return std::make_unique<ObjectCacheStressor<SampledLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU") {
+      return std::make_unique<ObjectCacheStressor<SplitLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU5B") {
+      return std::make_unique<ObjectCacheStressor<SplitLru5BAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
     }
     throw std::invalid_argument(fmt::format(
@@ -243,6 +267,18 @@ std::unique_ptr<Stressor> Stressor::makeStressor(
           cacheConfig, stressorConfig, std::move(generator));
     } else if (cacheConfig.allocator == "LRU5B2Q") {
       return std::make_unique<CacheStressor<Lru5B2QAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU") {
+      return std::make_unique<CacheStressor<SampledLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SLRU5B") {
+      return std::make_unique<CacheStressor<SampledLru5BAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU") {
+      return std::make_unique<CacheStressor<SplitLruAllocator>>(
+          cacheConfig, stressorConfig, std::move(generator));
+    } else if (cacheConfig.allocator == "SPLITLRU5B") {
+      return std::make_unique<CacheStressor<SplitLru5BAllocator>>(
           cacheConfig, stressorConfig, std::move(generator));
     }
   }

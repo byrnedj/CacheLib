@@ -48,6 +48,19 @@ class CacheMonitorFactory {
   virtual std::unique_ptr<CacheMonitor> create(Lru2QAllocator& cache) = 0;
   virtual std::unique_ptr<CacheMonitor> create(Lru5BAllocator& cache) = 0;
   virtual std::unique_ptr<CacheMonitor> create(Lru5B2QAllocator& cache) = 0;
+  // the newer container types are optional for monitor factories
+  virtual std::unique_ptr<CacheMonitor> create(SampledLruAllocator&) {
+    return nullptr;
+  }
+  virtual std::unique_ptr<CacheMonitor> create(SampledLru5BAllocator&) {
+    return nullptr;
+  }
+  virtual std::unique_ptr<CacheMonitor> create(SplitLruAllocator&) {
+    return nullptr;
+  }
+  virtual std::unique_ptr<CacheMonitor> create(SplitLru5BAllocator&) {
+    return nullptr;
+  }
 };
 
 // Parse memory tiers configuration from JSON config
@@ -86,7 +99,9 @@ struct NavyArenaConfig : public JSONConfig {
 };
 
 struct CacheConfig : public JSONConfig {
-  // by defaullt, lru allocator. can be set to LRU-2Q.
+  // by default, lru allocator. LRU, LRU2Q, LRU5B, LRU5B2Q, SLRU (sampled
+  // LRU, no container lock), SLRU5B, SPLITLRU (insert / eviction regions
+  // with separate locks), SPLITLRU5B
   std::string allocator{"LRU"};
 
   // if set, we will persist the cache across cachebench runs. The directory
@@ -119,6 +134,15 @@ struct CacheConfig : public JSONConfig {
   bool useCombinedLockForIterators{false};
   bool insertToFirstFreeTier{false};
   bool evictIfNotAccessed{false};
+
+  // sampled LRU params: members sampled per eviction and the number of
+  // random points the sample is drawn from
+  uint64_t sampledLruSampleSize{16};
+  uint64_t sampledLruSamplePoints{4};
+
+  // split LRU params
+  uint64_t splitLruMigrationBatch{64};
+  bool splitLruSecondChance{true};
 
   // LRU param
   uint64_t lruIpSpec{0};

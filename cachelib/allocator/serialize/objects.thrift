@@ -182,6 +182,53 @@ struct MMTinyLFUObject {
   3: required MultiDListObject lrus;
 }
 
+struct MMSampledLruConfig {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required i32 lruRefreshTime;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  2: required bool updateOnWrite;
+  3: bool updateOnRead = true;
+  4: i32 sampleSize = 16;
+  5: i32 samplePoints = 4;
+}
+
+// membership is rebuilt from the items on restart, only the config and the
+// size are persisted
+struct MMSampledLruObject {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required MMSampledLruConfig config;
+  2: i64 size = 0;
+}
+
+struct MMSampledLruCollection {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required map<MemoryDescriptorObject, MMSampledLruObject> containers;
+}
+
+struct MMSplitLruConfig {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required i32 lruRefreshTime;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  2: required bool updateOnWrite;
+  3: bool updateOnRead = true;
+  4: i32 migrationBatch = 64;
+  5: bool secondChance = true;
+}
+
+struct MMSplitLruObject {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required MMSplitLruConfig config;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  2: required DListObject insertList;
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  3: required DListObject evictList;
+}
+
+struct MMSplitLruCollection {
+  @thrift.AllowUnsafeRequiredFieldQualifier
+  1: required map<MemoryDescriptorObject, MMSplitLruObject> containers;
+}
+
 struct MMTinyLFUCollection {
   @thrift.AllowUnsafeRequiredFieldQualifier
   1: required map<MemoryDescriptorObject, MMTinyLFUObject> containers;

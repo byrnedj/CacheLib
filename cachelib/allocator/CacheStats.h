@@ -532,6 +532,9 @@ struct GlobalCacheStats {
   // Number of evictions that were skipped due to filtering
   uint64_t numEvictionsFiltered{0};
 
+  // sampled candidates dropped because they were removed after sampling
+  uint64_t numEvictFailStaleCandidate{0};
+
   // number of eviction failures
   uint64_t numEvictionFailureFromAccessContainer{0};
   uint64_t numEvictionFailureFromConcurrentFill{0};

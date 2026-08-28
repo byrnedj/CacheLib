@@ -248,6 +248,10 @@ struct Stats {
   // Evictions skipped due to filtering
   AtomicCounter evictFiltered{0};
 
+  // sampled eviction candidates that were removed between being sampled
+  // and being marked (MMSampledLru)
+  AtomicCounter evictFailStaleCandidate{0};
+
   // Eviction failures due to parent cannot be removed from access container
   AtomicCounter evictFailParentAC{0};
 

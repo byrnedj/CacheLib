@@ -185,6 +185,16 @@ class RAMCacheComponent;
 // provide an AccessType::Hook and AccessType::Container with
 // find/insert/remove interface similar to a hash table.
 //
+namespace detail {
+// optional MMContainer hooks (see MMSampledLru)
+template <typename C>
+constexpr bool kMMNeedsCandidateConfirmation =
+    requires { requires C::kNeedsCandidateConfirmation; };
+template <typename C>
+constexpr bool kMMNeedsMembershipRestore =
+    requires { requires C::kNeedsMembershipRestore; };
+} // namespace detail
+
 template <typename CacheTrait>
 class CacheAllocator : public CacheBase {
  public:
@@ -851,6 +861,10 @@ class CacheAllocator : public CacheBase {
   // (re)assign the allocation classes of every tier to its movers using the
   // static one class per thread layout
   void assignBackgroundMoverMemory();
+
+  // for MM containers that do not persist their membership: re-register
+  // every item that is marked as being in a container (warm restart)
+  void restoreMMContainerMembership();
 
   // install a plan (classes per mover): pushes the assignments to the movers
   // and rebuilds the class -> movers table used by the foreground
@@ -1568,7 +1582,10 @@ class CacheAllocator : public CacheBase {
                  sizeof(typename RefcountWithFlags::Value) + sizeof(uint32_t) +
                  sizeof(uint32_t) + sizeof(KAllocation)) == sizeof(Item),
                 "vtable overhead");
-  static_assert((20 + (3 * sizeof(CompressedPtrType))) == sizeof(Item),
+  // the MM hook is two compressed pointers plus a 4 byte time for the list
+  // based containers; MMSampledLru keeps no links and uses 8 bytes
+  static_assert((16 + sizeof(CompressedPtrType) +
+                 sizeof(typename MMType::template Hook<Item>)) == sizeof(Item),
                 "item overhead is 32 bytes for 4 byte compressed pointer and "
                 "35 bytes for 5 bytes compressed pointer.");
 
@@ -3227,6 +3244,12 @@ void CacheAllocator<CacheTrait>::initCommon(bool dramCacheAttached) {
   // Initialize aggregate pool stats from config
   aggregatePoolStats_ = config_.isAggregatePoolStatsEnabled();
 
+  if constexpr (detail::kMMNeedsMembershipRestore<MMContainer>) {
+    if (dramCacheAttached) {
+      restoreMMContainerMembership();
+    }
+  }
+
   if (config_.nvmConfig.has_value()) {
     if (config_.nvmCacheAP) {
       nvmAdmissionPolicy_ = config_.nvmCacheAP;
@@ -4720,6 +4743,20 @@ CacheAllocator<CacheTrait>::getNextCandidate(TierId tid,
       }
 
       XDCHECK(candidate_->isMoving() || candidate_->isMarkedForEviction());
+      // containers that hand out candidates without holding a lock need the
+      // candidate confirmed now that it is marked and cannot be freed
+      if constexpr (detail::kMMNeedsCandidateConfirmation<MMContainer>) {
+        if (!mmContainer.confirmCandidate(*candidate_)) {
+          if (candidate_->isMarkedForEviction()) {
+            candidate_->unmarkForEviction();
+          } else {
+            candidate_->unmarkMoving();
+          }
+          stats_.evictFailStaleCandidate.inc();
+          ++itr;
+          continue;
+        }
+      }
       // markForEviction to make sure no other thead is evicting the item
       // nor holding a handle to that item if this is last tier
       // since we won't be moving the item to the next tier
@@ -4863,6 +4900,18 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
         }
       }
 
+      if constexpr (detail::kMMNeedsCandidateConfirmation<MMContainer>) {
+        if (!mmContainer.confirmCandidate(*candidate_)) {
+          if (candidate_->isMarkedForEviction()) {
+            candidate_->unmarkForEviction();
+          } else {
+            candidate_->unmarkMoving();
+          }
+          stats_.evictFailStaleCandidate.inc();
+          ++itr;
+          continue;
+        }
+      }
       // markForEviction to make sure no other thead is evicting the item
       // nor holding a handle to that item
 
@@ -7443,6 +7492,33 @@ auto CacheAllocator<CacheTrait>::createBgWorkerMemoryAssignments(
 }
 
 template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::restoreMMContainerMembership() {
+  if constexpr (!detail::kMMNeedsMembershipRestore<MMContainer>) {
+    return;
+  } else {
+  for (TierId tid = 0; tid < getNumTiers(); tid++) {
+    allocator_[tid]->forEachAllocation([&](void* ptr, AllocInfo info) {
+      auto* item = static_cast<Item*>(ptr);
+      // free slots carry stale bytes: only trust slots that hold a valid,
+      // accessible item
+      if (!item->isInMMContainer() || item->isChainedItem()) {
+        return true;
+      }
+      auto handle = findFromRawAlloc(ptr, info.allocSize);
+      if (!handle) {
+        handle = findFromRawAlloc(ptr, info.allocSize, true /* expired */);
+      }
+      if (!handle || handle.get() != item) {
+        return true;
+      }
+      getMMContainer(tid, info.poolId, info.classId).restoreMember(*item);
+      return true;
+    });
+  }
+  }
+}
+
+template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::assignBackgroundMoverMemory() {
   std::vector<std::vector<BackgroundMoverAssignment>> plan(
       backgroundMover_.size());
@@ -7786,6 +7862,10 @@ using LruAllocatorSpinBuckets = CacheAllocator<LruCacheWithSpinBucketsTrait>;
 //     otherwise, item will enter cold queue
 //  3. items in cold queue are evicted to make room for new items
 using Lru2QAllocator = CacheAllocator<Lru2QCacheTrait>;
+using SampledLruAllocator = CacheAllocator<SampledLruCacheTrait>;
+using SampledLru5BAllocator = CacheAllocator<SampledLru5BCacheTrait>;
+using SplitLruAllocator = CacheAllocator<SplitLruCacheTrait>;
+using SplitLru5BAllocator = CacheAllocator<SplitLru5BCacheTrait>;
 using Lru5B2QAllocator = CacheAllocator<Lru5B2QCacheTrait>;
 
 // CacheAllocator with Tiny LFU eviction policy

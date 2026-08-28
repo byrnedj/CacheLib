@@ -18,6 +18,8 @@
 #include "cachelib/allocator/ChainedHashTable.h"
 #include "cachelib/allocator/MM2Q.h"
 #include "cachelib/allocator/MMLru.h"
+#include "cachelib/allocator/MMSampledLru.h"
+#include "cachelib/allocator/MMSplitLru.h"
 #include "cachelib/allocator/MMTinyLFU.h"
 #include "cachelib/allocator/MMWTinyLFU.h"
 #include "cachelib/allocator/memory/CompressedPtr.h"
@@ -71,6 +73,34 @@ struct WTinyLFUCacheTrait {
   using AccessType = ChainedHashTable;
   using AccessTypeLocks = ChainedHashTableBucketMutexes;
   using CompressedPtrType = CompressedPtr4B;
+};
+
+struct SampledLruCacheTrait {
+  using MMType = MMSampledLru;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr4B;
+};
+
+struct SampledLru5BCacheTrait {
+  using MMType = MMSampledLru;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr5B;
+};
+
+struct SplitLruCacheTrait {
+  using MMType = MMSplitLru;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr4B;
+};
+
+struct SplitLru5BCacheTrait {
+  using MMType = MMSplitLru;
+  using AccessType = ChainedHashTable;
+  using AccessTypeLocks = ChainedHashTableBucketMutexes;
+  using CompressedPtrType = CompressedPtr5B;
 };
 
 struct Lru5BCacheTrait {

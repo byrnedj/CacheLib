@@ -524,6 +524,25 @@ inline typename Lru2QAllocator::MMConfig makeMMConfig(
                                   config.useCombinedLockForIterators);
 }
 
+// sampled LRU (the 4 and 5 byte pointer variants share the config type)
+template <>
+inline typename SampledLruAllocator::MMConfig makeMMConfig(
+    CacheConfig const& config) {
+  return SampledLruAllocator::MMConfig(
+      config.lruRefreshSec, config.lruUpdateOnWrite, config.lruUpdateOnRead,
+      static_cast<uint32_t>(config.sampledLruSampleSize),
+      static_cast<uint32_t>(config.sampledLruSamplePoints));
+}
+// split LRU
+template <>
+inline typename SplitLruAllocator::MMConfig makeMMConfig(
+    CacheConfig const& config) {
+  return SplitLruAllocator::MMConfig(
+      config.lruRefreshSec, config.lruUpdateOnWrite, config.lruUpdateOnRead,
+      static_cast<uint32_t>(config.splitLruMigrationBatch),
+      config.splitLruSecondChance);
+}
+
 template <typename Allocator>
 uint64_t Cache<Allocator>::fetchNandWrites() const {
   size_t total = 0;
