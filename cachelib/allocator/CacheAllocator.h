@@ -3628,9 +3628,35 @@ CacheAllocator<CacheTrait>::allocateInternalTier(TierId tid,
     if (!fromBgThread) {
       if (auto* mover = backgroundMoverFor(tid, pid, cid)) {
         mover->requestWakeUp();
-        // optionally give the mover a moment to free memory before evicting
-        // in the foreground
-        if (config_.backgroundEvictionWait.count() > 0) {
+        if (config_.backgroundEvictionOnly) {
+          // wait for the mover to hand memory back to the class: spin
+          // briefly, then back off to short sleeps so that many waiting
+          // threads do not burn the cores the movers need
+          const auto deadline = std::chrono::steady_clock::now() +
+                                config_.backgroundEvictionOnlyTimeout;
+          uint32_t spins = 0;
+          do {
+            if (spins < 256) {
+              folly::asm_volatile_pause();
+            } else {
+              std::this_thread::sleep_for(std::chrono::microseconds(
+                  std::min<uint32_t>(50, spins - 255)));
+              if ((spins & 7) == 0) {
+                mover->requestWakeUp();
+              }
+            }
+            spins++;
+            memory = allocator_[tid]->allocate(pid, requiredSize);
+          } while (memory == nullptr && !isFastShutdownTriggered() &&
+                   std::chrono::steady_clock::now() < deadline);
+          if (memory != nullptr) {
+            stats_.numBackgroundEvictionWaits.inc();
+          } else {
+            stats_.numForegroundEvictionFallbacks.inc();
+          }
+        } else if (config_.backgroundEvictionWait.count() > 0) {
+          // optionally give the mover a moment to free memory before
+          // evicting in the foreground
           const auto deadline = std::chrono::steady_clock::now() +
                                 config_.backgroundEvictionWait;
           do {
@@ -7966,20 +7992,35 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
     const bool dsa = false;
 #endif
     // with the DSA the copies of a batch go out as one batch descriptor (64
-    // is DTO's limit), and the previous batch is relinked while it runs
+    // is DTO's limit); up to kDsaInFlight batches are in flight per thread
+    // and completed ones are relinked while later ones copy
     const size_t kBatch = dsa ? 64 : 32;
     std::vector<void*> stragglers;
-    std::vector<std::pair<Item*, Item*>> batch; // (old, copy)
-    std::vector<std::pair<Item*, Item*>> inFlight; // copied, not relinked
+    std::vector<std::pair<Item*, Item*>> batch; // (old, copy), CPU path
     batch.reserve(kBatch);
-    std::vector<void*> dsaDst, dsaSrc;
-    std::vector<size_t> dsaSizes;
-    if (dsa) {
-      inFlight.reserve(kBatch);
-      dsaDst.reserve(kBatch);
-      dsaSrc.reserve(kBatch);
-      dsaSizes.reserve(kBatch);
+#ifdef CACHELIB_BUILD_WITH_DTO
+    constexpr size_t kDsaInFlight = 8;
+    struct DsaBatch {
+      dto_batch_op* op{nullptr};
+      std::vector<std::pair<Item*, Item*>> items;
+      std::vector<void*> dst, src;
+      std::vector<size_t> sizes;
+      bool submitted{false};
+    };
+    // movers live as long as the cache; the ops are never freed
+    static thread_local std::vector<DsaBatch> dsaRing;
+    size_t dsaHead = 0, dsaTail = 0, dsaInFlight = 0;
+    if (dsa && dsaRing.empty()) {
+      dsaRing.resize(kDsaInFlight + 1);
+      for (auto& b : dsaRing) {
+        b.op = dto_batch_op_new();
+        b.items.reserve(kBatch);
+        b.dst.reserve(kBatch);
+        b.src.reserve(kBatch);
+        b.sizes.reserve(kBatch);
+      }
     }
+#endif
     auto relink = [&](Item* old, Item* nu) {
       nu->ref_.resetForMove(old->isNvmClean());
       auto hdl = acquire(nu);
@@ -8012,40 +8053,57 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
       items.clear();
     };
     auto flush = [&]() {
-#ifdef CACHELIB_BUILD_WITH_DTO
-      if (dsa) {
-        if (!dsaDst.empty()) {
-          // DTO submits the batch, runs the callback while the accelerator
-          // works, waits, and copies on the CPU whatever it did not take.
-          // The callback relinks the batch copied before this one.
-          struct Ctx {
-            decltype(relinkAll)* fn;
-            std::vector<std::pair<Item*, Item*>>* items;
-          } ctx{&relinkAll, &inFlight};
-          dto_batch_copy(
-              dsaDst.data(), dsaSrc.data(), dsaSizes.data(),
-              static_cast<int>(dsaDst.size()),
-              [](void* arg) {
-                auto* c = static_cast<Ctx*>(arg);
-                (*c->fn)(*c->items);
-              },
-              &ctx);
-          dsaDst.clear();
-          dsaSrc.clear();
-          dsaSizes.clear();
-          XDCHECK(inFlight.empty());
-          inFlight.swap(batch);
-        } else {
-          relinkAll(inFlight);
-        }
-        return;
-      }
-#endif
       if (nonTemporal) {
         detail::nonTemporalFence();
       }
       relinkAll(batch);
     };
+#ifdef CACHELIB_BUILD_WITH_DTO
+    auto dsaComplete = [&](DsaBatch& b) {
+      if (b.submitted) {
+        while (dto_batch_poll(b.op) == DTO_ASYNC_PENDING) {
+          folly::asm_volatile_pause();
+        }
+        b.submitted = false;
+      }
+      relinkAll(b.items);
+      b.dst.clear();
+      b.src.clear();
+      b.sizes.clear();
+    };
+    auto dsaSubmit = [&]() {
+      auto& b = dsaRing[dsaTail];
+      if (b.items.empty()) {
+        return;
+      }
+      const int rc = dto_submit_batch_copy(b.op, b.dst.data(), b.src.data(),
+                                           b.sizes.data(),
+                                           static_cast<int>(b.items.size()));
+      if (rc != DTO_ASYNC_SUBMITTED) {
+        // nothing was copied: do it here and relink right away
+        for (size_t i = 0; i < b.items.size(); i++) {
+          std::memcpy(b.dst[i], b.src[i], b.sizes[i]);
+        }
+        dsaComplete(b);
+        return;
+      }
+      b.submitted = true;
+      dsaTail = (dsaTail + 1) % dsaRing.size();
+      if (++dsaInFlight == kDsaInFlight) {
+        dsaComplete(dsaRing[dsaHead]);
+        dsaHead = (dsaHead + 1) % dsaRing.size();
+        dsaInFlight--;
+      }
+    };
+    auto dsaDrain = [&]() {
+      dsaSubmit();
+      while (dsaInFlight > 0) {
+        dsaComplete(dsaRing[dsaHead]);
+        dsaHead = (dsaHead + 1) % dsaRing.size();
+        dsaInFlight--;
+      }
+    };
+#endif
     // reads of slots that may be freed or being written: the memory is not
     // reused while the slab is marked for release
     auto tryMove = [&](void* alloc, std::vector<void*>& failed) {
@@ -8075,11 +8133,20 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
         nextFree++;
       }
       const auto bytes = Item::getRequiredSize(item->getKey(), item->getSize());
+#ifdef CACHELIB_BUILD_WITH_DTO
       if (dsa) {
-        dsaDst.push_back(nu);
-        dsaSrc.push_back(item);
-        dsaSizes.push_back(bytes);
-      } else if (nonTemporal) {
+        auto& b = dsaRing[dsaTail];
+        b.items.emplace_back(item, nu);
+        b.dst.push_back(nu);
+        b.src.push_back(item);
+        b.sizes.push_back(bytes);
+        if (b.items.size() == kBatch) {
+          dsaSubmit();
+        }
+        return;
+      }
+#endif
+      if (nonTemporal) {
         detail::copyItemNonTemporal(nu, item, bytes);
       } else {
         std::memcpy(nu, item, bytes);
@@ -8104,8 +8171,12 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
     for (auto alloc : retry) {
       tryMove(alloc, stragglers);
     }
-    flush(); // last batch
-    flush(); // with the DSA: relink what the last batch left in flight
+#ifdef CACHELIB_BUILD_WITH_DTO
+    if (dsa) {
+      dsaDrain();
+    }
+#endif
+    flush(); // last CPU batch
 
     // 3. stragglers
     if (!stragglers.empty()) {
@@ -8220,7 +8291,11 @@ void CacheAllocator<CacheTrait>::rebalanceBackgroundMovers() {
     std::vector<Shard> shards;
     for (const auto& [md, bytes] : classBytes) {
       uint32_t share = 1;
-      if (totalBytes > 0 && bytes > 0) {
+      if (config_.backgroundEvictionOnly) {
+        // allocations wait on the movers: every mover works on every class
+        // that evicts, so that a hot class can use all the threads
+        share = bytes > 0 ? threads : 1;
+      } else if (totalBytes > 0 && bytes > 0) {
         share = static_cast<uint32_t>(std::max<long>(
             1, std::lround(threads * bytes / totalBytes)));
         share = std::min<uint32_t>(share, threads);

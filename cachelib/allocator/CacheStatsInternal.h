@@ -244,6 +244,8 @@ struct Stats {
   // foreground allocations that got memory freed by a background mover
   // instead of evicting themselves (see backgroundEvictionWait)
   AtomicCounter numBackgroundEvictionWaits{0};
+  // backgroundEvictionOnly: waits that timed out and evicted in the foreground
+  AtomicCounter numForegroundEvictionFallbacks{0};
 
   // Evictions skipped due to filtering
   AtomicCounter evictFiltered{0};

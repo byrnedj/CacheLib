@@ -391,6 +391,8 @@ struct CacheConfig : public JSONConfig {
   // foreground allocations wait this long for the class mover before
   // evicting themselves; 0 = evict right away
   size_t backgroundEvictionWaitUs{0};
+  bool backgroundEvictionOnly{false};
+  size_t backgroundEvictionOnlyTimeoutMs{1000};
   bool backgroundSlabMove{true};
   bool backgroundSlabMoveNonTemporal{false};
   bool backgroundSlabMoveDsa{false};

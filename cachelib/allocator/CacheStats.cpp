@@ -168,6 +168,7 @@ void Stats::populateGlobalCacheStats(GlobalCacheStats& ret) const {
   }
   ret.numWritebacks = accum(*numWritebacks);
   ret.numBackgroundEvictionWaits = numBackgroundEvictionWaits.get();
+  ret.numForegroundEvictionFallbacks = numForegroundEvictionFallbacks.get();
   ret.numCacheHits = accumTL(*cacheHits);
 
   ret.invalidAllocs = invalidAllocs.get();

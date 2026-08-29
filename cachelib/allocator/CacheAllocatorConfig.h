@@ -382,6 +382,21 @@ class CacheAllocatorConfig {
     return *this;
   }
 
+  // Keep the foreground out of eviction: when an allocation finds its class
+  // full and a background mover is responsible for the class, the request
+  // wakes the mover and waits for it to free memory instead of evicting
+  // itself. Only after backgroundEvictionOnlyTimeout does it fall back to a
+  // foreground eviction (counted in numForegroundEvictionFallbacks), so a
+  // stalled mover cannot hang the cache. Classes without a mover (e.g. the
+  // last tier with skipLastTier) evict in the foreground as before.
+  CacheAllocatorConfig& setBackgroundEvictionOnly(
+      bool enable,
+      std::chrono::milliseconds timeout = std::chrono::milliseconds{1000}) {
+    backgroundEvictionOnly = enable;
+    backgroundEvictionOnlyTimeout = timeout;
+    return *this;
+  }
+
   // Whether to run background movers on the last memory tier of a
   // multi-tier cache. Off by default: evicting from the last tier is a plain
   // unlink and the memory is recycled directly into the slot the incoming
@@ -699,6 +714,9 @@ class CacheAllocatorConfig {
   bool backgroundSlabMoveNonTemporal{false};
   // see setBackgroundSlabMoveDsa
   bool backgroundSlabMoveDsa{false};
+  // see setBackgroundEvictionOnly
+  bool backgroundEvictionOnly{false};
+  std::chrono::milliseconds backgroundEvictionOnlyTimeout{1000};
 
   // no background movers on the last tier of a multi-tier cache
   bool backgroundMoverSkipLastTier{true};

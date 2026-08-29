@@ -295,9 +295,20 @@ void BackgroundMover<CacheT>::checkAndRun() {
         traversalStats_.recordTraversalTime(end > begin ? end - begin : 0);
       }
     }
-    // stop when done, when asked to, or when a full pass could not move
-    // anything (e.g. every candidate is in use); the next run will retry
-    if (shouldStopWork() || allDone || !progress) {
+    // stop when asked to, or when a full pass could not move anything
+    // (e.g. every candidate is in use); the next run will retry
+    if (shouldStopWork() || !progress) {
+      break;
+    }
+    if (allDone) {
+      // the quota computed at the start is met; the classes may have filled
+      // up again meanwhile (allocations wait on us when the foreground does
+      // not evict), so recompute before going back to sleep
+      toFree = getNumItemsToFree(assignedMemory);
+      allDone = std::all_of(toFree.begin(), toFree.end(),
+                            [](const auto& kv) { return kv.second == 0; });
+    }
+    if (allDone) {
       break;
     }
   }
