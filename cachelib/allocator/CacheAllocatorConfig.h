@@ -373,6 +373,15 @@ class CacheAllocatorConfig {
     return *this;
   }
 
+  // Slab moves hand each batch of item copies to the DSA through DTO
+  // (dto_batch_copy) instead of copying on the CPU. Needs a cachelib built
+  // with BUILD_WITH_DTO and enabled DSA work queues; without them the
+  // copies silently run on the CPU. Off by default.
+  CacheAllocatorConfig& setBackgroundSlabMoveDsa(bool enable) {
+    backgroundSlabMoveDsa = enable;
+    return *this;
+  }
+
   // Whether to run background movers on the last memory tier of a
   // multi-tier cache. Off by default: evicting from the last tier is a plain
   // unlink and the memory is recycled directly into the slot the incoming
@@ -688,6 +697,8 @@ class CacheAllocatorConfig {
   bool backgroundSlabMove{true};
   // see setBackgroundSlabMoveNonTemporal
   bool backgroundSlabMoveNonTemporal{false};
+  // see setBackgroundSlabMoveDsa
+  bool backgroundSlabMoveDsa{false};
 
   // no background movers on the last tier of a multi-tier cache
   bool backgroundMoverSkipLastTier{true};

@@ -18,6 +18,9 @@
 
 #include <immintrin.h>
 #include <fmt/format.h>
+#ifdef CACHELIB_BUILD_WITH_DTO
+#include <dto.h>
+#endif
 #include <folly/CPortability.h>
 #include <folly/concurrency/AtomicSharedPtr.h>
 #include <folly/Likely.h>
@@ -7956,11 +7959,27 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
     // 2. per item, in small batches: mark and copy a batch, one store
     // fence, then relink the batch. An item is "moving" only while its
     // batch is in flight (a few microseconds).
-    constexpr size_t kBatch = 32;
     const bool nonTemporal = config_.backgroundSlabMoveNonTemporal;
+#ifdef CACHELIB_BUILD_WITH_DTO
+    const bool dsa = config_.backgroundSlabMoveDsa;
+#else
+    const bool dsa = false;
+#endif
+    // with the DSA the copies of a batch go out as one batch descriptor (64
+    // is DTO's limit), and the previous batch is relinked while it runs
+    const size_t kBatch = dsa ? 64 : 32;
     std::vector<void*> stragglers;
     std::vector<std::pair<Item*, Item*>> batch; // (old, copy)
+    std::vector<std::pair<Item*, Item*>> inFlight; // copied, not relinked
     batch.reserve(kBatch);
+    std::vector<void*> dsaDst, dsaSrc;
+    std::vector<size_t> dsaSizes;
+    if (dsa) {
+      inFlight.reserve(kBatch);
+      dsaDst.reserve(kBatch);
+      dsaSrc.reserve(kBatch);
+      dsaSizes.reserve(kBatch);
+    }
     auto relink = [&](Item* old, Item* nu) {
       nu->ref_.resetForMove(old->isNvmClean());
       auto hdl = acquire(nu);
@@ -7986,14 +8005,46 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
       wakeUpWaiters(old->getKey(), std::move(hdl));
       moved++;
     };
+    auto relinkAll = [&](std::vector<std::pair<Item*, Item*>>& items) {
+      for (auto [old, nu] : items) {
+        relink(old, nu);
+      }
+      items.clear();
+    };
     auto flush = [&]() {
+#ifdef CACHELIB_BUILD_WITH_DTO
+      if (dsa) {
+        if (!dsaDst.empty()) {
+          // DTO submits the batch, runs the callback while the accelerator
+          // works, waits, and copies on the CPU whatever it did not take.
+          // The callback relinks the batch copied before this one.
+          struct Ctx {
+            decltype(relinkAll)* fn;
+            std::vector<std::pair<Item*, Item*>>* items;
+          } ctx{&relinkAll, &inFlight};
+          dto_batch_copy(
+              dsaDst.data(), dsaSrc.data(), dsaSizes.data(),
+              static_cast<int>(dsaDst.size()),
+              [](void* arg) {
+                auto* c = static_cast<Ctx*>(arg);
+                (*c->fn)(*c->items);
+              },
+              &ctx);
+          dsaDst.clear();
+          dsaSrc.clear();
+          dsaSizes.clear();
+          XDCHECK(inFlight.empty());
+          inFlight.swap(batch);
+        } else {
+          relinkAll(inFlight);
+        }
+        return;
+      }
+#endif
       if (nonTemporal) {
         detail::nonTemporalFence();
       }
-      for (auto [old, nu] : batch) {
-        relink(old, nu);
-      }
-      batch.clear();
+      relinkAll(batch);
     };
     // reads of slots that may be freed or being written: the memory is not
     // reused while the slab is marked for release
@@ -8024,7 +8075,11 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
         nextFree++;
       }
       const auto bytes = Item::getRequiredSize(item->getKey(), item->getSize());
-      if (nonTemporal) {
+      if (dsa) {
+        dsaDst.push_back(nu);
+        dsaSrc.push_back(item);
+        dsaSizes.push_back(bytes);
+      } else if (nonTemporal) {
         detail::copyItemNonTemporal(nu, item, bytes);
       } else {
         std::memcpy(nu, item, bytes);
@@ -8049,7 +8104,8 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
     for (auto alloc : retry) {
       tryMove(alloc, stragglers);
     }
-    flush();
+    flush(); // last batch
+    flush(); // with the DSA: relink what the last batch left in flight
 
     // 3. stragglers
     if (!stragglers.empty()) {

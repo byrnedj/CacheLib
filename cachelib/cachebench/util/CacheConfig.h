@@ -393,6 +393,7 @@ struct CacheConfig : public JSONConfig {
   size_t backgroundEvictionWaitUs{0};
   bool backgroundSlabMove{true};
   bool backgroundSlabMoveNonTemporal{false};
+  bool backgroundSlabMoveDsa{false};
 
   // no background movers on the last tier of a multi-tier cache (its
   // memory is recycled by the movers of the tier above)

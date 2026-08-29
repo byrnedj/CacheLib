@@ -734,6 +734,7 @@ Cache<Allocator>::Cache(const CacheConfig& config,
   allocatorConfig_.setBackgroundSlabMove(config_.backgroundSlabMove);
   allocatorConfig_.setBackgroundSlabMoveNonTemporal(
       config_.backgroundSlabMoveNonTemporal);
+  allocatorConfig_.setBackgroundSlabMoveDsa(config_.backgroundSlabMoveDsa);
   allocatorConfig_.setBackgroundMoverSkipLastTier(
       config_.backgroundMoverSkipLastTier);
 

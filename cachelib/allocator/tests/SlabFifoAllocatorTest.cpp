@@ -102,8 +102,9 @@ class SlabFifoAllocatorTest : public AllocatorTest<AllocatorT> {
 
   // the background mover releases whole slabs of tier 0 and moves their
   // items to tier 1
-  void testMoverReleasesSlabs() {
+  void testMoverReleasesSlabs(bool dsa = false) {
     typename AllocatorT::Config config;
+    config.setBackgroundSlabMoveDsa(dsa);
     config.setCacheSize(12 * Slab::kSize);
     config.enableCachePersistence("/tmp");
     config.enablePoolRebalancing(nullptr, std::chrono::seconds{0});
@@ -187,6 +188,11 @@ using SlabFifoAllocatorTestT = SlabFifoAllocatorTest<SlabFifoAllocator>;
 TEST_F(SlabFifoAllocatorTestT, CopyOnWrite) { this->testCopyOnWrite(); }
 TEST_F(SlabFifoAllocatorTestT, MoverReleasesSlabs) {
   this->testMoverReleasesSlabs();
+}
+// with a DTO build and enabled DSA work queues the copies go through the
+// accelerator; otherwise the same path runs on the CPU
+TEST_F(SlabFifoAllocatorTestT, MoverReleasesSlabsDsa) {
+  this->testMoverReleasesSlabs(true);
 }
 
 } // namespace facebook::cachelib::tests
