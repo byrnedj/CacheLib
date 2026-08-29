@@ -174,6 +174,15 @@ void AllocationClass::addSlab(Slab* slab) {
   lock_->lock_combine([this, slab]() { addSlabLocked(slab); });
 }
 
+void AllocationClass::addSlabFullyAllocated(Slab* slab) {
+  XDCHECK_NE(nullptr, slab);
+  lock_->lock_combine([this, slab]() {
+    auto header = slabAlloc_.getSlabHeader(slab);
+    header->assignToClass(classId_, allocationSize_);
+    allocatedSlabs_.push_back(slab);
+  });
+}
+
 void* AllocationClass::addSlabAndAllocate(Slab* slab) {
   XDCHECK_NE(nullptr, slab);
   return lock_->lock_combine([this, slab]() {
@@ -646,6 +655,36 @@ void AllocationClass::completeSlabRelease(const SlabReleaseContext& context) {
   });
 }
 
+size_t AllocationClass::completeSlabReleaseWholesale(
+    const SlabReleaseContext& context) {
+  if (context.isReleased()) {
+    return 0;
+  }
+  auto slab = context.getSlab();
+  auto header = slabAlloc_.getSlabHeader(slab);
+  const auto slabPtrVal = getSlabPtrValue(slab);
+  return lock_->lock_combine([&]() -> size_t {
+    if (header == nullptr || header->getClassId() != getId() ||
+        !header->isMarkedForRelease()) {
+      throw std::runtime_error(
+          fmt::format("The slab at {} with header at {} is invalid",
+                      fmt::ptr(slab), fmt::ptr(header)));
+    }
+    auto it = slabReleaseAllocMap_.find(slabPtrVal);
+    size_t notFreed = 0;
+    if (it != slabReleaseAllocMap_.end()) {
+      for (const bool freed : it->second) {
+        notFreed += freed ? 0 : 1;
+      }
+      slabReleaseAllocMap_.erase(it);
+    }
+    header->clearClassAndUnmark();
+    --activeReleases_;
+    XDCHECK_GE(activeReleases_.load(), 0);
+    return notFreed;
+  });
+}
+
 void AllocationClass::checkSlabInRelease(const SlabReleaseContext& ctx,
                                          const void* memory) const {
   const auto* header = slabAlloc_.getSlabHeader(memory);
@@ -805,7 +844,10 @@ ACStats AllocationClass::getStats() const {
 
 std::pair<size_t, double> AllocationClass::getApproxUsage() const {
   const unsigned long long nSlabsAllocated = allocatedSlabs_.size();
-  if (nSlabsAllocated == 0) {
+  // slabs the class holds but has not carved yet are free memory of the
+  // class too (a released slab comes back here before it is reused)
+  const unsigned long long nSlabs = nSlabsAllocated + freeSlabs_.size();
+  if (nSlabs == 0) {
     return {0, 0.0};
   }
   const unsigned long long perSlab = getAllocsPerSlab();
@@ -816,8 +858,7 @@ std::pair<size_t, double> AllocationClass::getApproxUsage() const {
   const unsigned long long nFreedAllocs = freedAllocations_.size();
   const unsigned long long nActiveAllocs =
       nSlabsAllocated * perSlab - nFreedAllocs - freeAllocsInCurrSlab;
-  return {nActiveAllocs,
-          (double)nActiveAllocs / (double)(nSlabsAllocated * perSlab)};
+  return {nActiveAllocs, (double)nActiveAllocs / (double)(nSlabs * perSlab)};
 }
 
 decltype(AllocationClass::slabReleaseAllocMap_)::iterator

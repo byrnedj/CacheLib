@@ -354,6 +354,25 @@ class CacheAllocatorConfig {
   CacheAllocatorConfig& setBackgroundEvictionWait(
       std::chrono::microseconds wait);
 
+  // Slab based containers only: whether the background movers move whole
+  // slabs to the next tier (one copy, one relink per item) or work item by
+  // item. On by default.
+  CacheAllocatorConfig& setBackgroundSlabMove(bool enable) {
+    backgroundSlabMove = enable;
+    return *this;
+  }
+
+  // Slab moves copy items to the next tier with non-temporal stores. That
+  // saves the read-for-ownership traffic and keeps the copies out of the
+  // caches, which pays off when memory bandwidth is the bottleneck (e.g.
+  // the tiers are on another NUMA node); on an unloaded local memory system
+  // the per core throughput of non-temporal stores is lower than that of
+  // ordinary stores. Off by default.
+  CacheAllocatorConfig& setBackgroundSlabMoveNonTemporal(bool enable) {
+    backgroundSlabMoveNonTemporal = enable;
+    return *this;
+  }
+
   // Whether to run background movers on the last memory tier of a
   // multi-tier cache. Off by default: evicting from the last tier is a plain
   // unlink and the memory is recycled directly into the slot the incoming
@@ -664,6 +683,11 @@ class CacheAllocatorConfig {
   // how long a foreground allocation waits for the background mover to
   // free memory before evicting itself; 0 = evict right away
   std::chrono::microseconds backgroundEvictionWait{0};
+
+  // see setBackgroundSlabMove
+  bool backgroundSlabMove{true};
+  // see setBackgroundSlabMoveNonTemporal
+  bool backgroundSlabMoveNonTemporal{false};
 
   // no background movers on the last tier of a multi-tier cache
   bool backgroundMoverSkipLastTier{true};

@@ -154,6 +154,8 @@ class Stats : public StatsBase {
   uint64_t numBackgroundEvictionWaits{0};
   uint64_t numCopyOnWrites{0};
   uint64_t numSlabsEvicted{0};
+  uint64_t numSlabsMoved{0};
+  uint64_t numMoveWaits{0};
   DramIteratorStats dramIteratorStats;
 
   uint64_t numEvictions{0};
@@ -610,8 +612,10 @@ class Stats : public StatsBase {
                          numBackgroundEvictionWaits)
           << std::endl;
       if (numSlabsEvicted > 0) {
-        out << fmt::format("Slabs Evicted : {}  Copy On Writes : {}",
-                           numSlabsEvicted, numCopyOnWrites)
+        out << fmt::format("Slabs Evicted : {}  Slabs Moved : {}  Copy On "
+                           "Writes : {}  Move Waits : {}",
+                           numSlabsEvicted, numSlabsMoved, numCopyOnWrites,
+                           numMoveWaits)
             << std::endl;
       }
       out << fmt::format("Background Promoted Items : {}", totalBgPromoted)

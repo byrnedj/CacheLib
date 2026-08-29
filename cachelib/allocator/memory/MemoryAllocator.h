@@ -388,6 +388,13 @@ class MemoryAllocator {
   //        is set to kRebalance.
   void completeSlabRelease(const SlabReleaseContext& context);
 
+  // wholesale slab moves, see MemoryPool for the semantics
+  Slab* takeSlab(PoolId pid);
+  Slab* completeSlabReleaseAndTake(const SlabReleaseContext& context,
+                                   bool wholesale);
+  void completeSlabReleaseWholesale(const SlabReleaseContext& context);
+  void addSlabFullyAllocated(PoolId pid, ClassId cid, Slab* slab);
+
   // The startSlabRelease/completeSlabRelease methods are used with
   // SlabReleaseContext::kAdvise to advise away slabs, one at a time,
   // under memory pressure. Typically, pools are asked to advise away the

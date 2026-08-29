@@ -136,12 +136,22 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   FOLLY_DISABLE_ADDRESS_SANITIZER uint32_t getAllocSize() const noexcept {
     return allocSize;
   }
+  // allocation size of the class that last owned the slab, 0 if the slab
+  // memory was never carved (or was zeroed since)
+  FOLLY_DISABLE_ADDRESS_SANITIZER uint32_t getLastAllocSize() const noexcept {
+    return lastAllocSize;
+  }
+  FOLLY_DISABLE_ADDRESS_SANITIZER void setLastAllocSize(
+      uint32_t size) noexcept {
+    lastAllocSize = size;
+  }
 
   // Initialize a freshly carved or reclaimed header so it belongs to `pid`.
   FOLLY_DISABLE_ADDRESS_SANITIZER void initialize(PoolId pid) noexcept {
     poolId = pid;
     classId = Slab::kInvalidClassId;
     allocSize = 0;
+    lastAllocSize = 0;
     flags = 0;
   }
 
@@ -150,6 +160,9 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   FOLLY_DISABLE_ADDRESS_SANITIZER void resetAllocInfo() noexcept {
     poolId = Slab::kInvalidPoolId;
     classId = Slab::kInvalidClassId;
+    if (allocSize != 0) {
+      lastAllocSize = allocSize;
+    }
     allocSize = 0;
   }
 
@@ -182,6 +195,9 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   // marked-for-release flag.
   FOLLY_DISABLE_ADDRESS_SANITIZER void clearClassAndUnmark() noexcept {
     classId = Slab::kInvalidClassId;
+    if (allocSize != 0) {
+      lastAllocSize = allocSize;
+    }
     allocSize = 0;
     unSetFlag(SlabHeaderFlag::IS_MARKED_FOR_RELEASE);
   }
@@ -236,6 +252,9 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   // compressed pointer. If the offset of this changes, use the benchmark to
   // figure out if it moves the needle by a big margin.
   uint32_t allocSize{0};
+
+  // see getLastAllocSize()
+  uint32_t lastAllocSize{0};
 };
 
 // Definition for slab based resizing and rebalancing.

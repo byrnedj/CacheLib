@@ -263,6 +263,11 @@ class AllocationClass {
   // @param slab    a new slab to be added. This can NOT be nullptr.
   void addSlab(Slab* slab);
 
+  // Adds a slab whose allocations are all already in use (a slab whose
+  // contents were moved wholesale into it). The class never carves it; the
+  // allocations come back through free() like any other.
+  void addSlabFullyAllocated(Slab* slab);
+
   // acquires a new slab and return an allocation right away.
   // @param slab    a new slab to be added. This can NOT be nullptr.
   // @return  new allocation. This cannot fail.
@@ -338,6 +343,12 @@ class AllocationClass {
   //        a runtime_error is thrown when the context is invalid or
   //        the slab associated with the context is not in a valid state.
   void completeSlabRelease(const SlabReleaseContext& context);
+
+  // Like completeSlabRelease, but does not wait for the active allocations
+  // to be freed: the caller moved every one of them out and owns the slab.
+  //
+  // @return the number of allocations that were never freed through free()
+  size_t completeSlabReleaseWholesale(const SlabReleaseContext& context);
 
   // check if the slab has all its allocations freed back to the
   // AllocationClass.  This must be called only for a slab that has an active

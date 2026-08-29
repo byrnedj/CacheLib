@@ -135,6 +135,14 @@ class FOLLY_PACK_ATTR RefcountWithFlags {
 
   constexpr explicit RefcountWithFlags() = default;
 
+  // Reinitialize the word of a freshly copied item: no references, no admin
+  // bits, and only the nvm-clean flag carried over. Only valid while nobody
+  // else can see the item (bulk slab moves).
+  void resetForMove(bool nvmClean) noexcept {
+    __atomic_store_n(&refCount_, nvmClean ? getFlag<kNvmClean>() : Value{0},
+                     __ATOMIC_RELAXED);
+  }
+
   RefcountWithFlags(const RefcountWithFlags&) = delete;
   RefcountWithFlags& operator=(const RefcountWithFlags&) = delete;
   RefcountWithFlags(RefcountWithFlags&&) = delete;

@@ -307,6 +307,18 @@ class MMSlabFifo {
     // The caller releases the slab and reports back with slabReleased().
     void* slabToRelease() noexcept;
     // members counted in the given slab (diagnostics)
+    // Keep a slab out of victim selection while items are being moved
+    // into it (the slab is being filled from another tier).
+    void pinSlab(void* slab) {
+      getOrCreate(reinterpret_cast<uintptr_t>(slab))
+          ->pinned.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void unpinSlab(void* slab) noexcept {
+      if (auto* state = lookup(reinterpret_cast<uintptr_t>(slab))) {
+        state->pinned.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    }
+
     int64_t liveInSlab(void* slab) const noexcept {
       const auto* state = lookup(reinterpret_cast<uintptr_t>(slab));
       return state ? state->live.load(std::memory_order_acquire) : 0;

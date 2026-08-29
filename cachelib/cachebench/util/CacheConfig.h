@@ -380,6 +380,8 @@ struct CacheConfig : public JSONConfig {
   // foreground allocations wait this long for the class mover before
   // evicting themselves; 0 = evict right away
   size_t backgroundEvictionWaitUs{0};
+  bool backgroundSlabMove{true};
+  bool backgroundSlabMoveNonTemporal{false};
 
   // no background movers on the last tier of a multi-tier cache (its
   // memory is recycled by the movers of the tier above)

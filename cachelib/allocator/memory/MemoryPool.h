@@ -266,6 +266,29 @@ class MemoryPool {
   //        is set to kRebalance.
   void completeSlabRelease(const SlabReleaseContext& context);
 
+  // Wholesale slab moves (see CacheAllocator::moveSlabToNextTier):
+  //
+  // takeSlab: a slab from the pool's free slabs / the slab allocator, or
+  // nullptr if the pool is at its limit. The slab belongs to the pool but to
+  // no class until it is added with addSlabFullyAllocated.
+  Slab* takeSlab();
+
+  // Completes the release but keeps the slab out of the free list and
+  // returns it to the caller. Only for kRebalance releases without a
+  // receiver. With wholesale set the allocations need not have been freed:
+  // the caller unlinked every remaining one itself.
+  Slab* completeSlabReleaseAndTake(const SlabReleaseContext& context,
+                                   bool wholesale);
+
+  // Completes a release whose allocations were all moved out by the caller
+  // (no wait), and hands the slab to the receiver class of the context, or
+  // to the pool's free list if there is none.
+  void completeSlabReleaseWholesale(const SlabReleaseContext& context);
+
+  // Hands a slab obtained with takeSlab()/completeSlabReleaseAndTake() to a
+  // class with all its allocations already in use.
+  void addSlabFullyAllocated(ClassId cid, Slab* slab);
+
   // Reclaim the given number of advised away slabs for this pool from
   // the slab allocator.
   //
@@ -347,6 +370,13 @@ class MemoryPool {
   // get a slab for use based on the activeSize and maxSize. returns nullptr
   // if out of slab memory.
   Slab* getSlabLocked() noexcept;
+
+  // A slab that was carved by a class of another allocation size may still
+  // hold old item headers at offsets the new class will treat as slots
+  // (containers that walk slabs rely on the header bits). Zero it in that
+  // case; a slab that comes back with the same stride only has unlinked
+  // headers and is fine as is. Not to be called with the pool lock held.
+  void wipeForClass(Slab* slab, const AllocationClass& ac) noexcept;
 
   // create allocation classes corresponding to the pool's configuration.
   ACVector createAllocationClasses() const;

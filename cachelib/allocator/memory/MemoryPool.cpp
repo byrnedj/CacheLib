@@ -297,6 +297,7 @@ bool MemoryPool::provision(const std::vector<uint32_t>& slabsDistribution) {
   }
   for (size_t i = 0; i < slabsDistribution.size(); i++) {
     for (size_t j = 0; j < slabsDistribution[i]; ++j) {
+      wipeForClass(slabs.front(), *ac_[i]);
       ac_[i]->addSlab(slabs.front());
       slabs.pop_front();
     }
@@ -351,6 +352,7 @@ std::vector<void*> MemoryPool::allocateByCidBatch(ClassId cid, size_t batch) {
     }
 
     // add it to the allocation class and try to allocate.
+    wipeForClass(slab, ac);
     auto allocs3 = ac.addSlabAndAllocateBatch(slab, remain);
     // XDCHECK_NE(nullptr, alloc);
 
@@ -404,6 +406,9 @@ void* MemoryPool::allocate(uint32_t size) {
     // out of memory
     return nullptr;
   }
+  // the slab is ours now; the (possible) wipe does not need the pool lock
+  l.unlock();
+  wipeForClass(slab, ac);
 
   // add it to the allocation class and try to allocate.
   alloc = ac.addSlabAndAllocate(slab);
@@ -503,6 +508,7 @@ void MemoryPool::releaseSlab(SlabReleaseMode mode,
       // Pool's current size does not change since this slab is
       // given to another allocation class within the same pool
       auto& receiverAC = getAllocationClassFor(receiverClassId);
+      wipeForClass(const_cast<Slab*>(slab), receiverAC);
       receiverAC.addSlab(const_cast<Slab*>(slab));
     } else {
       {
@@ -624,6 +630,78 @@ void MemoryPool::completeSlabRelease(const SlabReleaseContext& context) {
   XDCHECK_EQ(slabAllocator_.getSlabHeader(slab)->getAllocSize(), 0u);
 
   releaseSlab(mode, slab, zeroOnRelease, context.getReceiverClassId());
+}
+
+void MemoryPool::wipeForClass(Slab* slab,
+                              const AllocationClass& ac) noexcept {
+  auto* header = slabAllocator_.getSlabHeader(slab);
+  const auto last = header->getLastAllocSize();
+  if (last == 0 || last == ac.getAllocSize()) {
+    return;
+  }
+#if FOLLY_SANITIZE_ADDRESS
+  if (slabAllocator_.isAsanPoisoningEnabled()) {
+    memsetNoAsan(slab->memoryAtOffset(0), 0, Slab::kSize);
+  } else {
+    memset(slab->memoryAtOffset(0), 0, Slab::kSize);
+  }
+#else
+  memset(slab->memoryAtOffset(0), 0, Slab::kSize);
+#endif
+  header->setLastAllocSize(0);
+}
+
+Slab* MemoryPool::takeSlab() {
+  LockHolder l(lock_);
+  return getSlabLocked();
+}
+
+Slab* MemoryPool::completeSlabReleaseAndTake(
+    const SlabReleaseContext& context, bool wholesale) {
+  if (context.isReleased()) {
+    throw std::invalid_argument("context is already released");
+  }
+  if (context.getReceiverClassId() != Slab::kInvalidClassId ||
+      context.getMode() != SlabReleaseMode::kRebalance) {
+    throw std::invalid_argument(
+        "a slab can only be taken from a rebalance release without receiver");
+  }
+  auto slab = const_cast<Slab*>(context.getSlab());
+  auto& ac = getAllocationClassFor(context.getClassId());
+  if (wholesale) {
+    const auto notFreed = ac.completeSlabReleaseWholesale(context);
+    currAllocSize_ -= notFreed * ac.getAllocSize();
+  } else {
+    ac.completeSlabRelease(context);
+  }
+  // the slab stays with the pool: its size does not change
+  ++nSlabRebalance_;
+  return slab;
+}
+
+void MemoryPool::completeSlabReleaseWholesale(
+    const SlabReleaseContext& context) {
+  if (context.isReleased()) {
+    return;
+  }
+  if (context.getMode() != SlabReleaseMode::kRebalance) {
+    throw std::invalid_argument(
+        "wholesale completion only for rebalance releases");
+  }
+  auto& ac = getAllocationClassFor(context.getClassId());
+  const auto notFreed = ac.completeSlabReleaseWholesale(context);
+  currAllocSize_ -= notFreed * ac.getAllocSize();
+  releaseSlab(SlabReleaseMode::kRebalance, context.getSlab(),
+              context.shouldZeroOnRelease(), context.getReceiverClassId());
+}
+
+void MemoryPool::addSlabFullyAllocated(ClassId cid, Slab* slab) {
+  XDCHECK_EQ(slabAllocator_.getSlabHeader(slab)->getPoolId(), getId());
+  auto& ac = getAllocationClassFor(cid);
+  ac.addSlabFullyAllocated(slab);
+  // every allocation of the slab counts as active; the ones the caller does
+  // not use come back through free()
+  currAllocSize_ += ac.getAllocSize() * ac.getAllocsPerSlab();
 }
 
 MPStats MemoryPool::getStats() const {

@@ -540,6 +540,8 @@ struct GlobalCacheStats {
 
   // slabs evicted as a whole by the background movers
   uint64_t numSlabsEvicted{0};
+  uint64_t numSlabsMoved{0};
+  uint64_t numMoveWaits{0};
 
   // number of eviction failures
   uint64_t numEvictionFailureFromAccessContainer{0};

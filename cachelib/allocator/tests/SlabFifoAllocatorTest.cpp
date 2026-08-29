@@ -119,28 +119,67 @@ class SlabFifoAllocatorTest : public AllocatorTest<AllocatorT> {
         alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
     auto keys = fill(*alloc, pool);
     // keep the foreground busy so that the movers have work
-    for (int i = 0; i < 100 && alloc->getGlobalCacheStats().numSlabsEvicted == 0;
-         i++) {
-      for (int j = 0; j < 200; j++) {
-        auto key = "more" + std::to_string(i * 1000 + j);
-        auto handle = alloc->allocate(pool, key, 1000);
-        ASSERT_NE(handle, nullptr);
-        alloc->insertOrReplace(handle);
+    // every key encodes its payload so that moved items can be checked
+    auto expectedByte = [](const std::string& key) -> char {
+      if (key.rfind("key", 0) == 0) {
+        return 'a' + std::stoul(key.substr(3)) % 26;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    const auto stats = alloc->getGlobalCacheStats();
-    ASSERT_GT(stats.numSlabsEvicted, 0);
-    ASSERT_GT(stats.numWritebacks.at(0), 0);
-    ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
-    // items moved to tier 1 are still readable
-    size_t found = 0;
-    for (const auto& key : keys) {
-      if (alloc->find(key)) {
+      return 'A' + (std::stoul(key.substr(4)) % 1000) % 26;
+    };
+    auto verify = [&](const std::vector<std::string>& ks) {
+      size_t found = 0;
+      for (const auto& key : ks) {
+        auto handle = alloc->find(key);
+        if (!handle) {
+          continue;
+        }
         found++;
+        const char* mem = static_cast<const char*>(handle->getMemory());
+        EXPECT_EQ(handle->getKey(), key);
+        EXPECT_EQ(mem[0], expectedByte(key)) << key;
+        EXPECT_EQ(mem[999], expectedByte(key)) << key;
       }
+      return found;
+    };
+    std::vector<std::string> more;
+    auto churn = [&](uint64_t untilMoved) {
+      for (int i = 0; i < 400 &&
+                      alloc->getGlobalCacheStats().numSlabsMoved < untilMoved;
+           i++) {
+        for (int j = 0; j < 200; j++) {
+          auto key = "more" + std::to_string(more.size());
+          auto handle = alloc->allocate(pool, key, 1000);
+          ASSERT_NE(handle, nullptr);
+          std::memset(handle->getMemory(), expectedByte(key), 1000);
+          alloc->insertOrReplace(handle);
+          more.push_back(key);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    };
+    // phase 1: the first wholesale moves; the original keys are still there
+    churn(2);
+    {
+      const auto stats = alloc->getGlobalCacheStats();
+      ASSERT_GT(stats.numSlabsMoved, 0);
+      ASSERT_GT(stats.numWritebacks.at(0), 0);
+      ASSERT_GT(alloc->getPoolStats(1, pool).numItems(), 0);
+      ASSERT_GT(verify(keys), 0);
     }
+    // phase 2: tier 1 fills up, so moves have to evict tier 1 slabs first
+    churn(20);
+    ASSERT_GE(alloc->getGlobalCacheStats().numSlabsMoved, 20);
+    ASSERT_GT(alloc->getGlobalCacheStats().numSlabsEvicted, 0);
+    verify(keys);
+    const auto found = verify(more);
     ASSERT_GT(found, 0);
+    alloc->shutDown();
+    alloc.reset();
+    // a warm restart re-attaches with the moved items in place
+    auto restored =
+        std::make_unique<AllocatorT>(AllocatorT::SharedMemAttach, config);
+    alloc = std::move(restored);
+    ASSERT_EQ(verify(more), found);
   }
 };
 

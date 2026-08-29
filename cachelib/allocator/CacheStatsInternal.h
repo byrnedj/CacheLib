@@ -257,6 +257,10 @@ struct Stats {
 
   // slabs evicted as a whole by the background movers
   AtomicCounter numSlabsEvicted{0};
+  // slabs moved wholesale to the next tier by the background movers
+  AtomicCounter numSlabsMoved{0};
+  // lookups that had to wait for an item that was being moved
+  AtomicCounter numMoveWaits{0};
 
   // Eviction failures due to parent cannot be removed from access container
   AtomicCounter evictFailParentAC{0};

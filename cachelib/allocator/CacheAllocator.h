@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <immintrin.h>
 #include <fmt/format.h>
 #include <folly/CPortability.h>
 #include <folly/concurrency/AtomicSharedPtr.h>
@@ -199,6 +200,93 @@ constexpr bool kMMNeedsMembershipRestore =
 // (see MMSlabFifo); writers of an item in a slab under release get a copy
 template <typename C>
 constexpr bool kMMHasSlabEviction = requires { requires C::kHasSlabEviction; };
+
+// Copies an item to a slot in another tier with non-temporal stores: the
+// destination is written once and rarely read soon, so this avoids pulling
+// its lines into the caches (and the read-for-ownership traffic) while the
+// movers stream whole slabs. The widest store the CPU has is picked once.
+template <size_t kWidth, typename Vec, Vec (*Load)(const void*),
+          void (*Store)(void*, Vec)>
+FOLLY_ALWAYS_INLINE void copyNonTemporalImpl(char* d, const char* s,
+                                             size_t n) {
+  // head: up to the store alignment of the destination
+  const size_t head = std::min(
+      n, (kWidth - (reinterpret_cast<uintptr_t>(d) & (kWidth - 1))) &
+             (kWidth - 1));
+  if (head) {
+    std::memcpy(d, s, head);
+    d += head;
+    s += head;
+    n -= head;
+  }
+  while (n >= kWidth) {
+    Store(d, Load(s));
+    d += kWidth;
+    s += kWidth;
+    n -= kWidth;
+  }
+  if (n) {
+    std::memcpy(d, s, n);
+  }
+}
+
+inline void nonTemporalFence() { _mm_sfence(); }
+
+__attribute__((target("avx512f"))) inline __m512i ntLoad512(const void* p) {
+  return _mm512_loadu_si512(p);
+}
+__attribute__((target("avx512f"))) inline void ntStore512(void* p, __m512i v) {
+  _mm512_stream_si512(reinterpret_cast<__m512i*>(p), v);
+}
+__attribute__((target("avx512f"))) inline void copyNonTemporal512(
+    void* d, const void* s, size_t n) {
+  copyNonTemporalImpl<64, __m512i, ntLoad512, ntStore512>(
+      static_cast<char*>(d), static_cast<const char*>(s), n);
+}
+__attribute__((target("avx2"))) inline __m256i ntLoad256(const void* p) {
+  return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+}
+__attribute__((target("avx2"))) inline void ntStore256(void* p, __m256i v) {
+  _mm256_stream_si256(reinterpret_cast<__m256i*>(p), v);
+}
+__attribute__((target("avx2"))) inline void copyNonTemporal256(
+    void* d, const void* s, size_t n) {
+  copyNonTemporalImpl<32, __m256i, ntLoad256, ntStore256>(
+      static_cast<char*>(d), static_cast<const char*>(s), n);
+}
+inline __m128i ntLoad128(const void* p) {
+  return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+}
+inline void ntStore128(void* p, __m128i v) {
+  _mm_stream_si128(reinterpret_cast<__m128i*>(p), v);
+}
+inline void copyNonTemporal128(void* d, const void* s, size_t n) {
+  copyNonTemporalImpl<16, __m128i, ntLoad128, ntStore128>(
+      static_cast<char*>(d), static_cast<const char*>(s), n);
+}
+
+// The caller issues the store fence (nonTemporalFence()) before the copy is
+// published: a locked instruction drains the write combining buffers, so
+// fencing once per batch of copies is much cheaper than once per item.
+inline void copyItemNonTemporal(void* dst, const void* src, size_t n) {
+  // small copies are cheaper (and kinder to the write combining buffers)
+  // as ordinary stores
+  if (n < 256) {
+    std::memcpy(dst, src, n);
+    return;
+  }
+  static void (*const impl)(void*, const void*, size_t) = [] {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f")) {
+      return &copyNonTemporal512;
+    }
+    if (__builtin_cpu_supports("avx2")) {
+      return &copyNonTemporal256;
+    }
+    return &copyNonTemporal128;
+  }();
+  impl(dst, src, n);
+}
 } // namespace detail
 
 template <typename CacheTrait>
@@ -889,6 +977,23 @@ class CacheAllocator : public CacheBase {
   // slab based containers only: called once every allocation of a slab
   // under release is freed and before the slab goes back to the pool
   void prepareSlabForNextOwner(TierId tid, const SlabReleaseContext& ctx);
+
+  // per item path of a slab release: every allocation is moved to the next
+  // tier or evicted. Returns {evicted, moved}.
+  std::pair<size_t, size_t> evictSlabAllocations(
+      TierId tid,
+      PoolId pid,
+      ClassId cid,
+      const SlabReleaseContext& ctx,
+      const std::vector<void*>& allocs);
+
+  // wholesale slab move to the next tier, see the definition
+  bool moveSlabToNextTier(TierId tid,
+                          PoolId pid,
+                          ClassId cid,
+                          const SlabReleaseContext& ctx,
+                          size_t& evicted,
+                          size_t& moved);
 
   // install a plan (classes per mover): pushes the assignments to the movers
   // and rebuilds the class -> movers table used by the foreground
@@ -2439,7 +2544,7 @@ class CacheAllocator : public CacheBase {
   // ensure it is safe for freeing.
   //
   // @param item        old item to be moved elsewhere
-  void evictForSlabRelease(Item& item);
+  void evictForSlabRelease(Item& item, bool keepMemory = false);
 
   // Helper function to create PutToken
   //
@@ -4392,6 +4497,7 @@ bool CacheAllocator<CacheTrait>::tryGetHandleWithWaitContextForMovingItem(
 
     auto ret = movesMap.try_emplace(item.getKey(), std::make_unique<MoveCtx>());
     ret.first->second->addWaiter(std::move(waitContext));
+    stats_.numMoveWaits.inc();
 
     handle = std::move(hdl);
     return true;
@@ -6504,14 +6610,11 @@ template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::prepareSlabForNextOwner(
     TierId tid, const SlabReleaseContext& ctx) {
   if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
-    // Every allocation in the slab is freed and the slab stays marked for
-    // release until completeSlabRelease(), so nobody else touches it now.
-    // The class that picks it up next may carve it at a different size, and
-    // the slab walk of a slab based container must not mistake leftover item
-    // headers at foreign offsets for members: wipe it, and drop whatever the
-    // container still counts for it.
+    // Every allocation in the slab is unlinked (its header bits are clear),
+    // so a class that carves it at the same size again sees no members. A
+    // class with another size gets it zeroed by the pool (wipeForClass).
+    // Drop whatever the container still counts for it.
     void* slab = const_cast<Slab*>(ctx.getSlab());
-    std::memset(slab, 0, Slab::kSize);
     getMMContainer(tid, ctx.getPoolId(), ctx.getClassId()).slabDrained(slab);
   }
 }
@@ -6730,7 +6833,8 @@ CacheAllocator<CacheTrait>::allocateNewItemForOldItem(const Item& oldItem) {
 }
 
 template <typename CacheTrait>
-void CacheAllocator<CacheTrait>::evictForSlabRelease(Item& item) {
+void CacheAllocator<CacheTrait>::evictForSlabRelease(Item& item,
+                                                     bool keepMemory) {
   stats_.numEvictionAttempts.inc();
 
   typename NvmCacheT::PutToken token;
@@ -6768,9 +6872,11 @@ void CacheAllocator<CacheTrait>::evictForSlabRelease(Item& item) {
   stats_.numEvictionSuccesses.inc();
 
   XDCHECK(evicted->getRefCount() == 0);
-  const auto res =
-      releaseBackToAllocator(*evicted, RemoveContext::kEviction, false);
-  XDCHECK(res == ReleaseRes::kReleased);
+  // with keepMemory the caller takes the whole slab: the item is destroyed
+  // but its memory is not handed back to the allocator (kRecycled)
+  const auto res = releaseBackToAllocator(*evicted, RemoveContext::kEviction,
+                                          false, keepMemory ? evicted : nullptr);
+  XDCHECK(res == (keepMemory ? ReleaseRes::kRecycled : ReleaseRes::kReleased));
 }
 
 template <typename CacheTrait>
@@ -7644,6 +7750,41 @@ CacheAllocator<CacheTrait>::copyOnWriteIfSlabMoving(WriteHandle handle) {
 }
 
 template <typename CacheTrait>
+std::pair<size_t, size_t> CacheAllocator<CacheTrait>::evictSlabAllocations(
+    TierId tid,
+    PoolId pid,
+    ClassId cid,
+    const SlabReleaseContext& ctx,
+    const std::vector<void*>& allocs) {
+  size_t evicted = 0;
+  size_t moved = 0;
+  const bool lastTier = tid + 1 >= getNumTiers();
+  util::Throttler throttler(config_.throttleConfig);
+  for (auto alloc : allocs) {
+    Item& item = *static_cast<Item*>(alloc);
+    if (!markMovingForSlabRelease(ctx, alloc, throttler)) {
+      continue; // already freed
+    }
+    if (!lastTier && !item.isChainedItem() && !item.hasChainedItem() &&
+        !item.isExpired()) {
+      auto movedHdl = tryEvictToNextMemoryTier(item, true);
+      if (movedHdl) {
+        (*stats_.numWritebacks)[tid][pid][cid].inc();
+        wakeUpWaiters(item.getKey(), std::move(movedHdl));
+        removeFromMMContainer(item);
+        // the copy lives on in the next tier; only the memory goes
+        releaseBackToAllocator(item, RemoveContext::kNormal, true, nullptr);
+        moved++;
+        continue;
+      }
+    }
+    evictForSlabRelease(item);
+    evicted++;
+  }
+  return {evicted, moved};
+}
+
+template <typename CacheTrait>
 std::pair<size_t, size_t> CacheAllocator<CacheTrait>::releaseSlabForEviction(
     TierId tid, PoolId pid, ClassId cid, void* slab) {
   if constexpr (!detail::kMMHasSlabEviction<MMContainer>) {
@@ -7654,38 +7795,26 @@ std::pair<size_t, size_t> CacheAllocator<CacheTrait>::releaseSlabForEviction(
     size_t moved = 0;
     const bool lastTier = tid + 1 >= getNumTiers();
     try {
+      // the class keeps the slab: once emptied it goes straight back to its
+      // free slabs (same stride, no wipe, no pool round trip)
       auto ctx = allocator_[tid]->startSlabRelease(
-          pid, cid, Slab::kInvalidClassId, SlabReleaseMode::kRebalance, slab,
+          pid, cid, cid /* receiver */, SlabReleaseMode::kRebalance, slab,
           [this]() { return isFastShutdownTriggered(); });
       if (!ctx.isReleased()) {
-        util::Throttler throttler(config_.throttleConfig);
-        for (auto alloc : ctx.getActiveAllocations()) {
-          Item& item = *static_cast<Item*>(alloc);
-          if (!markMovingForSlabRelease(ctx, alloc, throttler)) {
-            continue; // already freed
-          }
-          if (!lastTier && !item.isChainedItem() && !item.hasChainedItem() &&
-              !item.isExpired()) {
-            auto movedHdl = tryEvictToNextMemoryTier(item, true);
-            if (movedHdl) {
-              (*stats_.numWritebacks)[tid][pid][cid].inc();
-              wakeUpWaiters(item.getKey(), std::move(movedHdl));
-              removeFromMMContainer(item);
-              // the copy lives on in the next tier; only the memory goes
-              releaseBackToAllocator(item, RemoveContext::kNormal, true,
-                                     nullptr);
-              moved++;
-              continue;
-            }
-          }
-          evictForSlabRelease(item);
-          evicted++;
+        bool done = false;
+        if (!lastTier && config_.backgroundSlabMove) {
+          done = moveSlabToNextTier(tid, pid, cid, ctx, evicted, moved);
         }
-        prepareSlabForNextOwner(tid, ctx);
-        allocator_[tid]->completeSlabRelease(ctx);
+        if (!done) {
+          std::tie(evicted, moved) = evictSlabAllocations(
+              tid, pid, cid, ctx, ctx.getActiveAllocations());
+          prepareSlabForNextOwner(tid, ctx);
+          allocator_[tid]->completeSlabRelease(ctx);
+        }
       }
       mmContainer.slabReleased(slab, true);
-      (*stats_.regularItemEvictions)[tid][pid][cid].add(evicted + moved);
+      // evictions are counted by evictForSlabRelease; moves are not
+      (*stats_.regularItemEvictions)[tid][pid][cid].add(moved);
       stats_.numSlabsEvicted.inc();
       return {evicted + moved, 0};
     } catch (const exception::SlabReleaseAborted&) {
@@ -7697,6 +7826,257 @@ std::pair<size_t, size_t> CacheAllocator<CacheTrait>::releaseSlabForEviction(
     }
     mmContainer.slabReleased(slab, false);
     return {evicted + moved, 0};
+  }
+}
+
+// Moves the contents of a slab under release to the next tier without any
+// per item allocator work:
+//
+//  1. destinations: if the next tier's class has enough free slots for the
+//     slab's items, take them in one batch (one allocator lock). This also
+//     keeps that free list short: nothing else drains it, and every slab
+//     release of that class walks it under the lock. Otherwise take a whole
+//     slab: a free one from the pool, or the next tier container's victim
+//     slab, evicted with a CAS per item and taken as is.
+//  2. per item: mark moving (one CAS, no allocator lock: while the slab is
+//     marked for release the allocator never reuses its memory, so a slot is
+//     either a linked item or dead), copy, relink (one hash bucket lock).
+//     An item is "moving" only while its own copy is in flight.
+//  3. items that could not be marked (held by a writer, chained, expired,
+//     nascent) take the per item path
+//  4. complete the source release wholesale: no per item frees
+//
+// Returns false, leaving the release untouched, if no destination could be
+// found.
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
+    TierId tid,
+    PoolId pid,
+    ClassId cid,
+    const SlabReleaseContext& ctx,
+    size_t& evicted,
+    size_t& moved) {
+  if constexpr (!detail::kMMHasSlabEviction<MMContainer>) {
+    return false;
+  } else {
+    const TierId nt = tid + 1;
+    auto& dstContainer = getMMContainer(nt, pid, cid);
+    void* src = const_cast<Slab*>(ctx.getSlab());
+    const auto& allocs = ctx.getActiveAllocations();
+    if (allocs.empty()) {
+      return false;
+    }
+    const size_t allocSize =
+        allocator_[tid]->getPool(pid).getAllocationClass(cid).getAllocSize();
+    const size_t perSlab = Slab::kSize / allocSize;
+
+    // 1. destinations
+    std::vector<void*> freeSlots; // batch of free slots, or
+    Slab* dst = nullptr;          // a whole slab
+    {
+      const auto acStats =
+          allocator_[nt]->getPool(pid).getAllocationClass(cid).getStats();
+      if (acStats.freeAllocs >= allocs.size()) {
+        freeSlots = allocator_[nt]->allocateByCidBatch(pid, cid, allocs.size());
+      }
+    }
+    if (freeSlots.empty()) {
+      dst = allocator_[nt]->takeSlab(pid);
+      if (dst == nullptr) {
+        void* victim = dstContainer.slabToRelease();
+        if (victim == nullptr) {
+          return false;
+        }
+        try {
+          auto dctx = allocator_[nt]->startSlabRelease(
+              pid, cid, Slab::kInvalidClassId, SlabReleaseMode::kRebalance,
+              victim, [this]() { return isFastShutdownTriggered(); });
+          if (dctx.isReleased()) {
+            // it was a free slab of the class: it is class-less now
+            dst = static_cast<Slab*>(victim);
+          } else {
+            std::vector<void*> stragglers;
+            {
+              folly::annotate_ignore_thread_sanitizer_guard g(__FILE__,
+                                                              __LINE__);
+              for (auto alloc : dctx.getActiveAllocations()) {
+                Item* item = static_cast<Item*>(alloc);
+                if (item->isChainedItem() || item->hasChainedItem() ||
+                    !item->markMoving()) {
+                  stragglers.push_back(alloc);
+                  continue;
+                }
+                evictForSlabRelease(*item, true /* keepMemory */);
+              }
+            }
+            if (!stragglers.empty()) {
+              evictSlabAllocations(nt, pid, cid, dctx, stragglers);
+            }
+            dstContainer.slabDrained(victim);
+            dst = allocator_[nt]->completeSlabReleaseAndTake(dctx, true);
+          }
+          stats_.numSlabsEvicted.inc();
+          dstContainer.slabReleased(victim, true);
+        } catch (...) {
+          dstContainer.slabReleased(victim, false);
+          throw;
+        }
+      }
+      // the class owns it from here on; keep it out of victim selection
+      // until it is filled
+      dstContainer.pinSlab(dst);
+      allocator_[nt]->addSlabFullyAllocated(pid, cid, dst);
+    }
+    SCOPE_EXIT {
+      if (dst != nullptr) {
+        dstContainer.unpinSlab(dst);
+      }
+    };
+
+    // slot bookkeeping: with a whole slab every item keeps its offset and
+    // the slots left over are freed at the end; with free slots the ones
+    // not consumed are freed at the end
+    std::vector<bool> used(dst ? perSlab : 0, false);
+    size_t nextFree = 0;
+    auto slotOf = [&](const void* p) {
+      return (reinterpret_cast<uintptr_t>(p) -
+              reinterpret_cast<uintptr_t>(src)) /
+             allocSize;
+    };
+    auto dstSlot = [&](size_t i) {
+      return reinterpret_cast<Item*>(reinterpret_cast<uintptr_t>(dst) +
+                                     i * allocSize);
+    };
+    auto releaseDeadCopy = [&](Item* nu) {
+      // header bits cleared so a slab walk never takes it for a member
+      nu->ref_.resetForMove(false);
+      allocator_[nt]->free(nu);
+    };
+
+    // 2. per item, in small batches: mark and copy a batch, one store
+    // fence, then relink the batch. An item is "moving" only while its
+    // batch is in flight (a few microseconds).
+    constexpr size_t kBatch = 32;
+    const bool nonTemporal = config_.backgroundSlabMoveNonTemporal;
+    std::vector<void*> stragglers;
+    std::vector<std::pair<Item*, Item*>> batch; // (old, copy)
+    batch.reserve(kBatch);
+    auto relink = [&](Item* old, Item* nu) {
+      nu->ref_.resetForMove(old->isNvmClean());
+      auto hdl = acquire(nu);
+      dstContainer.add(*nu);
+      if (!accessContainer_->replaceIfAccessible(*old, *nu)) {
+        // the item was removed under us; the copy is dead. Dropping the
+        // last handle of an unlinked item frees it.
+        dstContainer.remove(*nu);
+        hdl.markNascent();
+        hdl.reset();
+        evictForSlabRelease(*old);
+        evicted++;
+        return;
+      }
+      const auto frag = util::getFragmentation(*this, *nu);
+      (*stats_.fragmentationSize)[tid][pid][cid].sub(frag);
+      (*stats_.fragmentationSize)[nt][pid][cid].add(frag);
+      (*stats_.numWritebacks)[tid][pid][cid].inc();
+      // nobody can reach the old copy anymore (lookups incRef under the
+      // bucket lock, and it was replaced under that lock); clear its header
+      // bits so the slab reads as empty to a slab walk
+      old->ref_.resetForMove(false);
+      wakeUpWaiters(old->getKey(), std::move(hdl));
+      moved++;
+    };
+    auto flush = [&]() {
+      if (nonTemporal) {
+        detail::nonTemporalFence();
+      }
+      for (auto [old, nu] : batch) {
+        relink(old, nu);
+      }
+      batch.clear();
+    };
+    // reads of slots that may be freed or being written: the memory is not
+    // reused while the slab is marked for release
+    auto tryMove = [&](void* alloc, std::vector<void*>& failed) {
+      folly::annotate_ignore_thread_sanitizer_guard g(__FILE__, __LINE__);
+      Item* item = static_cast<Item*>(alloc);
+      if (item->isChainedItem() || item->hasChainedItem() ||
+          item->isExpired()) {
+        failed.push_back(alloc);
+        return;
+      }
+      Item* nu = nullptr;
+      if (dst != nullptr) {
+        nu = dstSlot(slotOf(item));
+      } else if (nextFree < freeSlots.size()) {
+        nu = static_cast<Item*>(freeSlots[nextFree]);
+      } else {
+        failed.push_back(alloc); // out of destinations
+        return;
+      }
+      if (!item->markMoving()) {
+        failed.push_back(alloc);
+        return;
+      }
+      if (dst != nullptr) {
+        used[slotOf(item)] = true;
+      } else {
+        nextFree++;
+      }
+      const auto bytes = Item::getRequiredSize(item->getKey(), item->getSize());
+      if (nonTemporal) {
+        detail::copyItemNonTemporal(nu, item, bytes);
+      } else {
+        std::memcpy(nu, item, bytes);
+      }
+      batch.emplace_back(item, nu);
+      if (batch.size() == kBatch) {
+        flush();
+      }
+    };
+    std::vector<void*> retry;
+    for (size_t i = 0; i < allocs.size(); i++) {
+      if (i + 1 < allocs.size()) {
+        // the next item's header (for the mark CAS) and first lines, while
+        // this one is copied
+        __builtin_prefetch(allocs[i + 1], 1 /* write */);
+        __builtin_prefetch(static_cast<const char*>(allocs[i + 1]) + 64);
+        __builtin_prefetch(static_cast<const char*>(allocs[i + 1]) + 128);
+      }
+      tryMove(allocs[i], retry);
+    }
+    // a second try for the ones a reader was just holding
+    for (auto alloc : retry) {
+      tryMove(alloc, stragglers);
+    }
+    flush();
+
+    // 3. stragglers
+    if (!stragglers.empty()) {
+      const auto [e, m] = evictSlabAllocations(tid, pid, cid, ctx, stragglers);
+      evicted += e;
+      moved += m;
+    }
+
+    // destinations that were not consumed go to the next tier's free list
+    if (dst != nullptr) {
+      for (size_t i = 0; i < perSlab; i++) {
+        if (!used[i]) {
+          releaseDeadCopy(dstSlot(i));
+        }
+      }
+    } else {
+      for (size_t i = nextFree; i < freeSlots.size(); i++) {
+        releaseDeadCopy(static_cast<Item*>(freeSlots[i]));
+      }
+    }
+
+    // 4. the source is empty: give it back without waiting on per item
+    // frees
+    prepareSlabForNextOwner(tid, ctx);
+    allocator_[tid]->completeSlabReleaseWholesale(ctx);
+    stats_.numSlabsMoved.inc();
+    return true;
   }
 }
 

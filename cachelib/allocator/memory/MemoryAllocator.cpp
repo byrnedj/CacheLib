@@ -228,6 +228,28 @@ void MemoryAllocator::completeSlabRelease(const SlabReleaseContext& context) {
   pool.completeSlabRelease(context);
 }
 
+Slab* MemoryAllocator::takeSlab(PoolId pid) {
+  return memoryPoolManager_.getPoolById(pid).takeSlab();
+}
+
+Slab* MemoryAllocator::completeSlabReleaseAndTake(
+    const SlabReleaseContext& context, bool wholesale) {
+  return memoryPoolManager_.getPoolById(context.getPoolId())
+      .completeSlabReleaseAndTake(context, wholesale);
+}
+
+void MemoryAllocator::completeSlabReleaseWholesale(
+    const SlabReleaseContext& context) {
+  memoryPoolManager_.getPoolById(context.getPoolId())
+      .completeSlabReleaseWholesale(context);
+}
+
+void MemoryAllocator::addSlabFullyAllocated(PoolId pid,
+                                            ClassId cid,
+                                            Slab* slab) {
+  memoryPoolManager_.getPoolById(pid).addSlabFullyAllocated(cid, slab);
+}
+
 void MemoryAllocator::abortSlabRelease(const SlabReleaseContext& context) {
   auto pid = context.getPoolId();
   auto& pool = memoryPoolManager_.getPoolById(pid);
