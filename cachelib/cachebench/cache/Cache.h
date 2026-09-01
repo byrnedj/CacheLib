@@ -735,6 +735,7 @@ Cache<Allocator>::Cache(const CacheConfig& config,
   allocatorConfig_.setBackgroundSlabMoveNonTemporal(
       config_.backgroundSlabMoveNonTemporal);
   allocatorConfig_.setBackgroundSlabMoveDsa(config_.backgroundSlabMoveDsa);
+  allocatorConfig_.setBackgroundDsaBatchMove(config_.backgroundDsaBatchMove);
   allocatorConfig_.setBackgroundEvictionOnly(
       config_.backgroundEvictionOnly,
       std::chrono::milliseconds(config_.backgroundEvictionOnlyTimeoutMs));

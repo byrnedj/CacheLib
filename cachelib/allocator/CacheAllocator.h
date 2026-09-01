@@ -235,6 +235,71 @@ FOLLY_ALWAYS_INLINE void copyNonTemporalImpl(char* d, const char* s,
 
 inline void nonTemporalFence() { _mm_sfence(); }
 
+// Collects payload copies of a batch move and hands them to the DSA as
+// batch descriptors (through DTO); metadata work proceeds while the copies
+// are in flight and wait() is called right before the items are published.
+// Copies the accelerator does not take (no DTO build, no work queues, batch
+// of one) run on the CPU at submit().
+class BatchPayloadCopier {
+ public:
+  void add(void* dst, const void* src, size_t n) {
+    dst_.push_back(dst);
+    src_.push_back(const_cast<void*>(src));
+    sizes_.push_back(n);
+  }
+  void submit() {
+#ifdef CACHELIB_BUILD_WITH_DTO
+    size_t i = 0;
+    size_t opIdx = 0;
+    static thread_local std::vector<dto_batch_op*> ops;
+    while (i < dst_.size()) {
+      const int n = static_cast<int>(
+          std::min<size_t>(DTO_BATCH_MAX, dst_.size() - i));
+      if (n >= 2) {
+        if (opIdx == ops.size()) {
+          ops.push_back(dto_batch_op_new()); // movers live forever
+        }
+        if (dto_submit_batch_copy(ops[opIdx], &dst_[i], &src_[i], &sizes_[i],
+                                  n) == DTO_ASYNC_SUBMITTED) {
+          inFlight_.push_back(ops[opIdx]);
+          opIdx++;
+          i += n;
+          continue;
+        }
+      }
+      for (int j = 0; j < n; j++) {
+        std::memcpy(dst_[i + j], src_[i + j], sizes_[i + j]);
+      }
+      i += n;
+    }
+#else
+    for (size_t i = 0; i < dst_.size(); i++) {
+      std::memcpy(dst_[i], src_[i], sizes_[i]);
+    }
+#endif
+  }
+  void wait() {
+#ifdef CACHELIB_BUILD_WITH_DTO
+    for (auto* op : inFlight_) {
+      while (dto_batch_poll(op) == DTO_ASYNC_PENDING) {
+        folly::asm_volatile_pause();
+      }
+    }
+    inFlight_.clear();
+#endif
+    dst_.clear();
+    src_.clear();
+    sizes_.clear();
+  }
+
+ private:
+  std::vector<void*> dst_, src_;
+  std::vector<size_t> sizes_;
+#ifdef CACHELIB_BUILD_WITH_DTO
+  std::vector<dto_batch_op*> inFlight_;
+#endif
+};
+
 __attribute__((target("avx512f"))) inline __m512i ntLoad512(const void* p) {
   return _mm512_loadu_si512(p);
 }
@@ -2070,7 +2135,8 @@ class CacheAllocator : public CacheBase {
   //               successfully.
   bool moveRegularItem(Item& oldItem,
                        WriteHandle& newItemHdl,
-                       bool skipAddInMMContainer = false);
+                       bool skipAddInMMContainer = false,
+                       bool skipCopy = false);
 
   // template class for viewAsChainedAllocs that takes either ReadHandle or
   // WriteHandle
@@ -4553,7 +4619,8 @@ void CacheAllocator<CacheTrait>::wakeUpWaiters(folly::StringPiece key,
 template <typename CacheTrait>
 bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
                                                  WriteHandle& newItemHdl,
-                                                 bool skipAddInMMContainer) {
+                                                 bool skipAddInMMContainer,
+                                                 bool skipCopy) {
   XDCHECK(oldItem.isMoving());
   // If an item is expired, proceed to eviction.
   if (oldItem.isExpired()) {
@@ -4578,7 +4645,10 @@ bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
   // responsibility to invalidate them. The move can only fail after this
   // statement if the old item has been removed or replaced, in which case it
   // should be fine for it to be left in an inconsistent state.
-  if (config_.moveCb) {
+  if (skipCopy) {
+    // the payload was copied (or is guaranteed done) by the caller, e.g. a
+    // DSA batch copy that completed before this publish
+  } else if (config_.moveCb) {
     config_.moveCb(oldItem, *newItemHdl, nullptr);
   } else {
     // If there is no move callback, we can just copy the data from the old
@@ -4706,9 +4776,7 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
   }
   unsigned int maxSearchTries = batch*4;
 
-  auto iterateAndMark = [this, batch,
-                         maxSearchTries,
-                         &candidates,
+  auto iterateAndMark = [this, batch, maxSearchTries, &candidates,
                          &mmContainer](auto&& itr) {
 
     unsigned int searchTries = 0;
@@ -4722,8 +4790,16 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
            itr && candidates.size() < batch) {
       ++searchTries;
       auto* candidate = itr.get();
-      if (!candidate->isChainedItem() && 
-          candidate->isAccessed() && //only promote accessed items
+      // only promote items that were used in this tier: containers whose
+      // promotion iterator is ordered by access recency report that by
+      // position (isPromotable), the rest by the accessed flag
+      bool promotable;
+      if constexpr (requires { MMContainer::isPromotable(*candidate); }) {
+        promotable = MMContainer::isPromotable(*candidate);
+      } else {
+        promotable = candidate->isAccessed();
+      }
+      if (!candidate->isChainedItem() && promotable &&
           candidate->markMoving()) {
         mmContainer.remove(itr);
         candidates.push_back(candidate);
@@ -4745,6 +4821,19 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
   }
   
   //1. get and item handle from a new allocation
+  // as in getNextCandidates: submit the payload copies into the freed
+  // slots first, do the metadata while the DSA works, publish after wait()
+  const bool dsaBatch = config_.backgroundDsaBatchMove;
+  detail::BatchPayloadCopier copier;
+  if (dsaBatch) {
+    for (size_t i = 0; i < candidates.size(); i++) {
+      Item* candidate = candidates[i];
+      auto* dst = reinterpret_cast<uint8_t*>(blankAllocs[i]) +
+                  Item::getRequiredSize(candidate->getKey(), 0);
+      copier.add(dst, candidate->getMemory(), candidate->getSize());
+    }
+    copier.submit();
+  }
   for (int i = 0; i < candidates.size(); i++) {
     Item *candidate = candidates[i];
     WriteHandle newItemHdl = acquire(new (blankAllocs[i]) 
@@ -4765,7 +4854,18 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
   }
   //2. add in batch to mmContainer
   auto& newMMContainer = getMMContainer(tid, pid, cid);
-  uint32_t added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end());
+  // a promoted item goes to the Warm region of the tier above when the
+  // container distinguishes one
+  uint32_t added;
+  if constexpr (requires {
+                  newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
+                                          true);
+                }) {
+    added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
+                                    true /* toWarm */);
+  } else {
+    added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end());
+  }
   XDCHECK_EQ(added,newAllocs.size());
   if (added != newAllocs.size()) {
     throw std::runtime_error(
@@ -4773,19 +4873,25 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
                       newAllocs[added]->toString(),newHandles[added]->toString()));
   }
   //3. copy item data - don't need to add in mmContainer
+  if (dsaBatch) {
+    copier.wait();
+  }
+  std::vector<Item*> movedSources; // freed in one batch below
+  movedSources.reserve(candidates.size());
   for (int i = 0; i < candidates.size(); i++) {
     Item *candidate = candidates[i];
     WriteHandle newHandle = std::move(newHandles[i]);
-    bool moved = moveRegularItem(*candidate,newHandle, true);
+    bool moved = moveRegularItem(*candidate,newHandle, true, dsaBatch);
     if (moved) {
       XDCHECK(candidate->getKey() == newHandle->getKey());
       auto ref = candidate->unmarkMoving();
       XDCHECK_EQ(ref,0);
       wakeUpWaiters(candidate->getKey(), std::move(newHandle));
-      const auto res =
-          releaseBackToAllocator(*candidate, RemoveContext::kNormal, false);
-      XDCHECK(res == ReleaseRes::kReleased);
-      
+      // the copy lives on in the tier above: only the memory goes back,
+      // in one batch (no remove callback, no destructor)
+      (*stats_.fragmentationSize)[tid+1][pid][cid].sub(
+          util::getFragmentation(*this, *candidate));
+      movedSources.push_back(candidate);
     } else {
       typename NvmCacheT::PutToken token{};
       
@@ -4797,6 +4903,10 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
           releaseBackToAllocator(*candidate, RemoveContext::kNormal, false);
       XDCHECK(res == ReleaseRes::kReleased);
     }
+  }
+  if (!movedSources.empty()) {
+    allocator_[tid+1]->freeBatch(movedSources.begin(), movedSources.end(),
+                                 pid, cid);
   }
   return candidates.size();
 }
@@ -5159,6 +5269,23 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   
   //1. get and item handle from a new allocation
   //if we are last tier or eviction only => move to step 4
+  // Submit the payload copies before touching the destinations: the DSA
+  // copies payloads while the CPU constructs the headers and keys (disjoint
+  // bytes of the same allocations), links the new items into the next
+  // tier's MM container, and only the publish below waits for the data.
+  const bool dsaBatch = config_.backgroundDsaBatchMove;
+  detail::BatchPayloadCopier copier;
+  if (dsaBatch) {
+    for (size_t i = 0; i < evictionData.size(); i++) {
+      Item* candidate = evictionData[i].candidate;
+      // payload location in the fresh allocation: right after the header
+      // and the key, exactly where the Item constructor will place it
+      auto* dst = reinterpret_cast<uint8_t*>(blankAllocs[i]) +
+                  Item::getRequiredSize(candidate->getKey(), 0);
+      copier.add(dst, candidate->getMemory(), candidate->getSize());
+    }
+    copier.submit();
+  }
   for (int i = 0; i < evictionData.size(); i++) {
     Item *candidate = evictionData[i].candidate;
     WriteHandle newItemHdl = acquire(new (blankAllocs[i]) 
@@ -5166,6 +5293,12 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
                  candidate->getCreationTime(), candidate->getExpiryTime()));
     XDCHECK(newItemHdl);
     if (newItemHdl) {
+      // the constructor's payload location must match what was handed to
+      // the copier before the header existed
+      XDCHECK(!dsaBatch ||
+              reinterpret_cast<uintptr_t>(newItemHdl->getMemory()) ==
+                  reinterpret_cast<uintptr_t>(blankAllocs[i]) +
+                      Item::getRequiredSize(candidate->getKey(), 0));
       newItemHdl.markNascent();
       (*stats_.fragmentationSize)[tid][pid][cid].add(
           util::getFragmentation(*this, *newItemHdl));
@@ -5180,7 +5313,18 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   //2. add in batch to mmContainer
   if (newAllocs.size() > 0) {
     auto& newMMContainer = getMMContainer(tid+1, pid, cid);
-    uint32_t added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end());
+    // a demoted item is neither a fresh insert nor eviction fodder: it goes
+    // to the Warm region when the container distinguishes one
+    uint32_t added;
+    if constexpr (requires {
+                    newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
+                                            true);
+                  }) {
+      added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
+                                      true /* toWarm */);
+    } else {
+      added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end());
+    }
     XDCHECK_EQ(added,newAllocs.size());
     if (added != newAllocs.size()) {
       throw std::runtime_error(
@@ -5188,11 +5332,14 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
                         newAllocs[added]->toString(),newHandles[added]->toString()));
     }
   }
-  //3. copy item data - don't need to add in mmContainer
+  if (dsaBatch) {
+    copier.wait();
+  }
+  //3. copy item data - don't need to add in mmContainer (copies already submitted)
   for (int i = 0; i < evictionData.size(); i++) {
     Item *candidate = evictionData[i].candidate;
     WriteHandle newHandle = std::move(newHandles[i]);
-    bool moved = moveRegularItem(*candidate,newHandle, true);
+    bool moved = moveRegularItem(*candidate,newHandle, true, dsaBatch);
     if (moved) {
       evictionData[i].moved = true;
       (*stats_.numWritebacks)[tid][pid][cid].inc();

@@ -27,6 +27,32 @@ TEST_F(MM2QTest, AddBasic) { testAddBasic(MM2Q::Config{}); }
 
 TEST_F(MM2QTest, RemoveBasic) { testRemoveBasic(MM2Q::Config{}); }
 
+// batch inserts from another tier (demotions / promotions) land in Warm,
+// regular inserts in Hot
+TEST_F(MM2QTest, AddBatchWarm) {
+  MM2Q::Config config{};
+  config.lruRefreshTime = 0;
+  Container c(config, {});
+  std::vector<std::unique_ptr<Node>> nodes;
+  std::vector<Node*> batch;
+  for (int i = 0; i < 8; i++) {
+    nodes.emplace_back(new Node{i});
+    batch.push_back(nodes.back().get());
+  }
+  ASSERT_EQ(c.addBatch(batch.begin(), batch.begin() + 4, true /* toWarm */),
+            4);
+  // warm-added nodes never enter the Hot queue (rebalance may have moved
+  // some of them on to Cold, which is fine: they are eviction candidates)
+  for (int i = 0; i < 4; i++) {
+    ASSERT_TRUE(nodes[i]->isInMMContainer());
+    ASSERT_NE(c.getLruType(*nodes[i]), MM2Q::LruType::Hot) << i;
+  }
+  ASSERT_EQ(c.addBatch(batch.begin() + 4, batch.end()), 4);
+  // regular adds go through Hot; the most recent one is still there
+  ASSERT_EQ(c.getLruType(*nodes[7]), MM2Q::LruType::Hot);
+  ASSERT_EQ(c.getStats().size, 8);
+}
+
 TEST_F(MM2QTest, RemoveWithSmallQueues) {
   MM2Q::Config config{};
   config.coldSizePercent = 10;

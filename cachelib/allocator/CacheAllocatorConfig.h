@@ -389,6 +389,11 @@ class CacheAllocatorConfig {
   // foreground eviction (counted in numForegroundEvictionFallbacks), so a
   // stalled mover cannot hang the cache. Classes without a mover (e.g. the
   // last tier with skipLastTier) evict in the foreground as before.
+  CacheAllocatorConfig& setBackgroundDsaBatchMove(bool enable) {
+    backgroundDsaBatchMove = enable;
+    return *this;
+  }
+
   CacheAllocatorConfig& setBackgroundEvictionOnly(
       bool enable,
       std::chrono::milliseconds timeout = std::chrono::milliseconds{1000}) {
@@ -714,6 +719,12 @@ class CacheAllocatorConfig {
   bool backgroundSlabMoveNonTemporal{false};
   // see setBackgroundSlabMoveDsa
   bool backgroundSlabMoveDsa{false};
+  // Batch movers (MM2Q item path): copy the payloads of a batch through
+  // the DSA as one batch descriptor and do the metadata work (destination
+  // headers, MM container inserts) while the copies are in flight. Needs a
+  // BUILD_WITH_DTO build and DSA work queues; otherwise the copies run on
+  // the CPU at the same point. Off by default.
+  bool backgroundDsaBatchMove{false};
   // see setBackgroundEvictionOnly
   bool backgroundEvictionOnly{false};
   std::chrono::milliseconds backgroundEvictionOnlyTimeout{1000};

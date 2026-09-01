@@ -41,6 +41,8 @@ struct BackgroundMoverAPIWrapper {
                                                         size_t promotionBatch) {
     return cache.traverseAndMoveItems(tid, pid, cid, evictionBatch, promotionBatch);
   }
+
+  static unsigned numTiers(C& cache) { return cache.getNumTiers(); }
   static std::pair<size_t, double> getApproxUsage(C& cache,
                                                   TierId tid,
                                                   PoolId pid,
@@ -269,7 +271,13 @@ void BackgroundMover<CacheT>::checkAndRun() {
       const auto md = assignment.md;
       const auto [tid, pid, cid] = md;
       size_t evictionBatch = evictionBatch_;
-      size_t promotionBatch = 0; // will enable with multi-tier support
+      // promotion pulls items from the tier below into this one, so it only
+      // applies to classes that have a tier below them
+      size_t promotionBatch =
+          static_cast<size_t>(tid) + 1 <
+                  BackgroundMoverAPIWrapper<CacheT>::numTiers(cache_)
+              ? promotionBatch_
+              : 0;
       if (toFree[md] == 0) {
         // no eviction work to be done since there is already at least
         // targetFree remaining in the class
