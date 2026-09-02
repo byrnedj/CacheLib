@@ -263,6 +263,13 @@ struct Stats {
   AtomicCounter numSlabsMoved{0};
   // lookups that had to wait for an item that was being moved
   AtomicCounter numMoveWaits{0};
+  // inclusive second tier: shadow copies made at insert, invalidated by
+  // replace/remove, published instead of a copy at demotion, and inserts
+  // that could not get second tier memory
+  AtomicCounter numShadowInserts{0};
+  AtomicCounter numShadowInvalidates{0};
+  AtomicCounter numShadowDemotions{0};
+  AtomicCounter numShadowAllocFailures{0};
 
   // Eviction failures due to parent cannot be removed from access container
   AtomicCounter evictFailParentAC{0};

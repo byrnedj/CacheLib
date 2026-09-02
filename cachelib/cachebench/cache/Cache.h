@@ -736,6 +736,7 @@ Cache<Allocator>::Cache(const CacheConfig& config,
       config_.backgroundSlabMoveNonTemporal);
   allocatorConfig_.setBackgroundSlabMoveDsa(config_.backgroundSlabMoveDsa);
   allocatorConfig_.setBackgroundDsaBatchMove(config_.backgroundDsaBatchMove);
+  allocatorConfig_.enableInclusiveSecondTier(config_.inclusiveSecondTier);
   allocatorConfig_.setBackgroundEvictionOnly(
       config_.backgroundEvictionOnly,
       std::chrono::milliseconds(config_.backgroundEvictionOnlyTimeoutMs));
@@ -1569,6 +1570,10 @@ std::unique_ptr<StatsBase> Cache<Allocator>::getStats() const {
   ret.numSlabsEvicted = cacheStats.numSlabsEvicted;
   ret.numSlabsMoved = cacheStats.numSlabsMoved;
   ret.numMoveWaits = cacheStats.numMoveWaits;
+  ret.numShadowInserts = cacheStats.numShadowInserts;
+  ret.numShadowInvalidates = cacheStats.numShadowInvalidates;
+  ret.numShadowDemotions = cacheStats.numShadowDemotions;
+  ret.numShadowAllocFailures = cacheStats.numShadowAllocFailures;
   ret.backgroundMoverClasses = cache_->getBackgroundMoverClassStats();
 
   ret.numCacheGets = cacheStats.numCacheGets;

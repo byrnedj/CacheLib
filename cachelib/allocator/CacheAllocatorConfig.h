@@ -389,6 +389,11 @@ class CacheAllocatorConfig {
   // foreground eviction (counted in numForegroundEvictionFallbacks), so a
   // stalled mover cannot hang the cache. Classes without a mover (e.g. the
   // last tier with skipLastTier) evict in the foreground as before.
+  CacheAllocatorConfig& enableInclusiveSecondTier(bool enable = true) {
+    inclusiveSecondTier = enable;
+    return *this;
+  }
+
   CacheAllocatorConfig& setBackgroundDsaBatchMove(bool enable) {
     backgroundDsaBatchMove = enable;
     return *this;
@@ -725,6 +730,12 @@ class CacheAllocatorConfig {
   // BUILD_WITH_DTO build and DSA work queues; otherwise the copies run on
   // the CPU at the same point. Off by default.
   bool backgroundDsaBatchMove{false};
+  // Inclusive second tier: an insert also places a shadow copy of the item
+  // in the second tier (not hash-accessible, aging in the second tier's MM
+  // container). A clean item is then demoted by publishing its shadow: no
+  // allocation, no copy. Writes and replaces invalidate the shadow. Only
+  // valid with two memory tiers and no NVM cache.
+  bool inclusiveSecondTier{false};
   // see setBackgroundEvictionOnly
   bool backgroundEvictionOnly{false};
   std::chrono::milliseconds backgroundEvictionOnlyTimeout{1000};

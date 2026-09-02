@@ -141,6 +141,7 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
   JSONSetVal(configJson, backgroundMoverRebalanceIntervalMilSec);
   JSONSetVal(configJson, backgroundEvictionWaitUs);
   JSONSetVal(configJson, backgroundDsaBatchMove);
+  JSONSetVal(configJson, inclusiveSecondTier);
   JSONSetVal(configJson, backgroundEvictionOnly);
   JSONSetVal(configJson, backgroundEvictionOnlyTimeoutMs);
   JSONSetVal(configJson, backgroundSlabMove);

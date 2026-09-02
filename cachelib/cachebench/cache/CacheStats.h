@@ -157,6 +157,10 @@ class Stats : public StatsBase {
   uint64_t numSlabsEvicted{0};
   uint64_t numSlabsMoved{0};
   uint64_t numMoveWaits{0};
+  uint64_t numShadowInserts{0};
+  uint64_t numShadowInvalidates{0};
+  uint64_t numShadowDemotions{0};
+  uint64_t numShadowAllocFailures{0};
   DramIteratorStats dramIteratorStats;
 
   uint64_t numEvictions{0};
@@ -623,6 +627,13 @@ class Stats : public StatsBase {
       }
       out << fmt::format("Background Promoted Items : {}", totalBgPromoted)
           << std::endl;
+      if (numShadowInserts > 0) {
+        out << fmt::format("Shadow Inserts : {}  Invalidates : {}  Clean "
+                           "Demotions : {}  Alloc Failures : {}",
+                           numShadowInserts, numShadowInvalidates,
+                           numShadowDemotions, numShadowAllocFailures)
+            << std::endl;
+      }
     }
 
     if (!dramIteratorStats.empty()) {

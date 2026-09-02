@@ -598,6 +598,9 @@ class CacheAllocator : public CacheBase {
 
     // item that is candidate for eviction
     Item* candidate;
+    // inclusive second tier: the claimed shadow to publish instead of
+    // allocating and copying
+    WriteHandle shadowHdl{};
     // set once the candidate has been moved to the next tier
     bool moved{false};
     // acutal alloc that will be recycled
@@ -1054,6 +1057,25 @@ class CacheAllocator : public CacheBase {
       ClassId cid,
       const SlabReleaseContext& ctx,
       const std::vector<void*>& allocs);
+
+  // Inclusive second tier helpers. The map holds raw pointers, so claiming
+  // must pin the item before its pointer may escape the shard lock: the
+  // eviction path erases the entry (under the shard lock) BEFORE freeing,
+  // which makes "entry present" imply "memory still live", and an incRef
+  // under the lock either pins the item or fails because the eviction has
+  // it marked. putShadow returns a handle to a displaced shadow of the
+  // same key (empty normally) pinned the same way.
+  WriteHandle putShadow(folly::StringPiece key, Item* shadow);
+  WriteHandle claimShadow(folly::StringPiece key);
+  void eraseShadowIfMatch(folly::StringPiece key, const Item* shadow);
+  // claim the key's shadow (if any) and free it; used when the copy in the
+  // second tier becomes stale (replace, remove, dirty demotion)
+  void invalidateShadow(folly::StringPiece key);
+  // unlink and free a claimed shadow that will not be published
+  void freeClaimedShadow(WriteHandle shadow);
+  // place a shadow copy of a freshly inserted first tier item in the
+  // second tier and mark the item clean
+  void insertShadowCopy(const WriteHandle& handle);
 
   // wholesale slab move to the next tier, see the definition
   bool moveSlabToNextTier(TierId tid,
@@ -3122,12 +3144,23 @@ class CacheAllocator : public CacheBase {
     alignas(folly::hardware_destructive_interference_size) MoveMap movesMap_;
   };
 
+  // Inclusive second tier: sharded key -> shadow copy in the second tier.
+  // A shadow is not hash-accessible; it ages in the second tier's MM
+  // container and carries the kNvmEvicted flag as its marker. Whoever
+  // erases an entry owns the next step for that shadow.
+  struct ShadowMapShard {
+    alignas(folly::hardware_destructive_interference_size) std::mutex mutex_;
+    folly::F14FastMap<std::string, Item*> map_;
+  };
+
   struct MoveLock {
     alignas(folly::hardware_destructive_interference_size) std::mutex moveLock_;
   };
 
   // a map of all pending moves
   std::vector<MovesMapShard> movesMap_;
+
+  std::vector<ShadowMapShard> shadowMap_;
 
   // a map of move locks for each shard
   std::vector<MoveLock> moveLock_;
@@ -3286,6 +3319,7 @@ CacheAllocator<CacheTrait>::CacheAllocator(
                         std::make_shared<MurmurHash2>()),
       shards_{config_.numShards},
       movesMap_(shards_),
+      shadowMap_(shards_),
       moveLock_(shards_),
       cacheCreationTime_{
           type != InitMemType::kMemAttach
@@ -4190,6 +4224,12 @@ CacheAllocator<CacheTrait>::releaseBackToAllocator(Item& it,
     throw std::runtime_error(
         fmt::format("cannot release this item: {}", it.toString()));
   }
+  if (UNLIKELY(config_.inclusiveSecondTier) && !it.isChainedItem() &&
+      it.isNvmEvicted()) {
+    // a shadow copy is being freed (second tier eviction or invalidation):
+    // its map entry, if still present, must go with it
+    eraseShadowIfMatch(it.getKey(), &it);
+  }
   const auto tid = getTierId(it);
   const auto allocInfo = allocator_[tid]->getAllocInfo(it.getMemory());
 
@@ -4519,7 +4559,8 @@ CacheAllocator<CacheTrait>::insertOrReplace(const WriteHandle& handle) {
 
     replaced = accessContainer_->insertOrReplace(*(handle.getInternal()));
 
-    if (replaced && replaced->isNvmClean() && !replaced->isNvmEvicted()) {
+    if (nvmCache_ && replaced && replaced->isNvmClean() &&
+        !replaced->isNvmEvicted()) {
       // item is to be replaced and the destructor will be executed
       // upon memory released, mark it in nvm to avoid destructor
       // executed from nvm
@@ -4550,6 +4591,16 @@ CacheAllocator<CacheTrait>::insertOrReplace(const WriteHandle& handle) {
   }
 
   handle.unmarkNascent();
+
+  if (UNLIKELY(config_.inclusiveSecondTier) && getNumTiers() > 1) {
+    // any copy of this key in the second tier is stale now; the new value
+    // reaches the second tier either as a fresh shadow (insert) or through
+    // its eventual demotion (replace)
+    invalidateShadow(hk.key());
+    if (!replaced) {
+      insertShadowCopy(handle);
+    }
+  }
 
   XDCHECK(handle);
   const auto result =
@@ -4748,6 +4799,15 @@ void CacheAllocator<CacheTrait>::unlinkItemForEviction(Item& it) {
   XDCHECK_EQ(0u, it.getRefCount());
   accessContainer_->remove(it, RemoveContext::kEviction, config_.preRemoveCb);
   removeFromMMContainer(it);
+
+  if (UNLIKELY(config_.inclusiveSecondTier) && !it.isChainedItem() &&
+      it.isNvmEvicted()) {
+    // A shadow copy is being evicted. Its map entry must be taken while the
+    // eviction mark is still set: once unmarkForEviction clears it, a
+    // demotion that claimed the entry could acquire the item right before
+    // the eviction frees it.
+    eraseShadowIfMatch(it.getKey(), &it);
+  }
 
   // Since we managed to mark the item for eviction we must be the only
   // owner of the item.
@@ -5233,6 +5293,31 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   });
   
 
+  // Inclusive second tier: a clean candidate already has its bytes in the
+  // second tier. Claim the shadow (whoever erases the map entry owns the
+  // next step) and publish it below instead of allocating and copying.
+  // Dirty candidates drop their stale shadow here and take the copy path.
+  std::vector<MoveData> shadowData;
+  if (UNLIKELY(config_.inclusiveSecondTier) && !lastTier &&
+      !evictionData.empty()) {
+    shadowData.reserve(evictionData.size());
+    auto keep = evictionData.begin();
+    for (auto& d : evictionData) {
+      if (!d.chainedItem && d.candidate->isNvmClean()) {
+        if (auto sh = claimShadow(d.candidate->getKey())) {
+          d.shadowHdl = std::move(sh);
+          shadowData.push_back(std::move(d));
+          continue;
+        }
+        // no shadow, or the second tier eviction owns and frees it
+      } else if (!d.chainedItem) {
+        invalidateShadow(d.candidate->getKey());
+      }
+      *keep++ = std::move(d);
+    }
+    evictionData.erase(keep, evictionData.end());
+  }
+
   std::vector<void*> blankAllocs;
   std::vector<Item*> newAllocs;
   std::vector<WriteHandle> newHandles;
@@ -5356,6 +5441,32 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   }
 
   //4. take care of the eviction only items
+  // publish the claimed shadows: pure metadata, the bytes are in place
+  for (auto& d : shadowData) {
+    Item* candidate = d.candidate;
+    Item* shadow = d.shadowHdl.getInternal();
+    shadow->unmarkNvmEvicted(); // a regular second tier item from here on
+    if (!candidate->isExpired() &&
+        accessContainer_->replaceIfAccessible(*candidate, *shadow)) {
+      d.moved = true;
+      (*stats_.numWritebacks)[tid][pid][cid].inc();
+      stats_.numShadowDemotions.inc();
+      auto ref = candidate->unmarkMoving();
+      XDCHECK_EQ(ref, 0);
+      wakeUpWaiters(candidate->getKey(), std::move(d.shadowHdl));
+    } else {
+      // the candidate expired or was removed under us: the shadow dies too
+      removeFromMMContainer(*shadow);
+      d.shadowHdl.markNascent();
+      d.shadowHdl.reset();
+      typename NvmCacheT::PutToken token = std::move(d.token);
+      auto ret = handleFailedMove(candidate, token);
+      XDCHECK(ret);
+    }
+    evictionData.push_back(std::move(d));
+  }
+  shadowData.clear();
+
   for (int i = 0; i < removeData.size(); i++) {
     Item *candidate = removeData[i].candidate;
     typename NvmCacheT::PutToken token = std::move(removeData[i].token);
@@ -5718,7 +5829,8 @@ CacheAllocator<CacheTrait>::removeImpl(HashedKey hk,
     success = accessContainer_->remove(item, RemoveContext::kNormal,
                                        config_.preRemoveCb);
 
-    if (removeFromNvm && success && item.isNvmClean() && !item.isNvmEvicted()) {
+    if (nvmCache_ && removeFromNvm && success && item.isNvmClean() &&
+        !item.isNvmEvicted()) {
       // item is to be removed and the destructor will be executed
       // upon memory released, mark it in nvm to avoid destructor
       // executed from nvm
@@ -5731,10 +5843,15 @@ CacheAllocator<CacheTrait>::removeImpl(HashedKey hk,
   // removed.
   removeFromMMContainer(item);
 
+  if (UNLIKELY(config_.inclusiveSecondTier) && success && getNumTiers() > 1) {
+    // the copy of this key in the second tier is stale
+    invalidateShadow(hk.key());
+  }
+
   // Enqueue delete to nvmCache if we know from the item that it was pulled in
   // from NVM. If the item was not pulled in from NVM, it is not possible to
   // have it be written to NVM.
-  if (removeFromNvm && item.isNvmClean()) {
+  if (nvmCache_ && removeFromNvm && item.isNvmClean()) {
     XDCHECK(tombstone);
     nvmCache_->remove(hk, std::move(tombstone));
   }
@@ -5945,6 +6062,11 @@ CacheAllocator<CacheTrait>::findFastToWrite(typename Item::Key key) {
   if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
     handle = copyOnWriteIfSlabMoving(std::move(handle));
   }
+  if (UNLIKELY(config_.inclusiveSecondTier)) {
+    // the write makes the second tier copy stale; the eviction path drops
+    // the shadow of a dirty item
+    handle->unmarkNvmClean();
+  }
   invalidateNvm(*handle);
   return handle;
 }
@@ -5978,6 +6100,11 @@ CacheAllocator<CacheTrait>::findToWrite(typename Item::Key key) {
   }
   if constexpr (detail::kMMHasSlabEviction<MMContainer>) {
     handle = copyOnWriteIfSlabMoving(std::move(handle));
+  }
+  if (UNLIKELY(config_.inclusiveSecondTier)) {
+    // the write makes the second tier copy stale; the eviction path drops
+    // the shadow of a dirty item
+    handle->unmarkNvmClean();
   }
   invalidateNvm(*handle);
   return handle;
@@ -6780,6 +6907,115 @@ void CacheAllocator<CacheTrait>::releaseSlab(PoolId pid,
         "a slab in pool {} victim {} receiver {}. Original ex msg: {}",
         pid, static_cast<int>(victim), static_cast<int>(receiver), e.what()));
   }
+}
+
+template <typename CacheTrait>
+typename CacheAllocator<CacheTrait>::WriteHandle
+CacheAllocator<CacheTrait>::putShadow(folly::StringPiece key, Item* shadow) {
+  auto& shard = shadowMap_[getShardForKey(key)];
+  std::lock_guard<std::mutex> l(shard.mutex_);
+  auto [it, inserted] = shard.map_.try_emplace(key.str(), shadow);
+  if (inserted) {
+    return {};
+  }
+  Item* old = it->second;
+  it->second = shadow;
+  // pin the displaced shadow under the lock; if the second tier eviction
+  // already owns it (mark set), it also erases stale entries and frees it
+  if (incRef(*old) != RefcountWithFlags::IncResult::kIncOk) {
+    return {};
+  }
+  return WriteHandle{old, *this};
+}
+
+template <typename CacheTrait>
+typename CacheAllocator<CacheTrait>::WriteHandle
+CacheAllocator<CacheTrait>::claimShadow(folly::StringPiece key) {
+  auto& shard = shadowMap_[getShardForKey(key)];
+  std::lock_guard<std::mutex> l(shard.mutex_);
+  auto it = shard.map_.find(key.str());
+  if (it == shard.map_.end()) {
+    return {};
+  }
+  Item* shadow = it->second;
+  // the entry is present, so the eviction path has not freed the item yet
+  // (it erases before freeing, under this lock): the memory is safe to
+  // read, and the incRef either pins it or fails against a set mark. On
+  // failure the entry stays: whoever owns the mark erases and frees.
+  if (incRef(*shadow) != RefcountWithFlags::IncResult::kIncOk) {
+    return {};
+  }
+  shard.map_.erase(it);
+  return WriteHandle{shadow, *this};
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::eraseShadowIfMatch(folly::StringPiece key,
+                                                    const Item* shadow) {
+  auto& shard = shadowMap_[getShardForKey(key)];
+  std::lock_guard<std::mutex> l(shard.mutex_);
+  auto it = shard.map_.find(key.str());
+  if (it != shard.map_.end() && it->second == shadow) {
+    shard.map_.erase(it);
+  }
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::freeClaimedShadow(WriteHandle shadow) {
+  // the shadow is ours (claimed and pinned): unlink it and let the handle
+  // drop free the memory
+  removeFromMMContainer(*shadow);
+  shadow.markNascent(); // no remove callback: the item was never visible
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::invalidateShadow(folly::StringPiece key) {
+  if (auto shadow = claimShadow(key)) {
+    stats_.numShadowInvalidates.inc();
+    freeClaimedShadow(std::move(shadow));
+  }
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::insertShadowCopy(const WriteHandle& handle) {
+  Item& it = *(handle.getInternal());
+  if (it.isChainedItem() || it.hasChainedItem() || it.isExpired() ||
+      getTierId(it) != 0) {
+    return;
+  }
+  const auto pid = allocator_[0]->getAllocInfo(it.getMemory()).poolId;
+  auto sh = allocateInternalTier(1, pid, it.getKey(), it.getSize(),
+                                 it.getCreationTime(), it.getExpiryTime(),
+                                 true /* fromBgThread: no wait machinery */,
+                                 true /* evict */);
+  if (!sh) {
+    stats_.numShadowAllocFailures.inc();
+    return;
+  }
+  std::memcpy(sh->getMemory(), it.getMemory(), it.getSize());
+  Item* shadow = sh.getInternal();
+  shadow->markNvmEvicted(); // the shadow marker
+  // age in the second tier like a demoted item; membership in the MM
+  // container is what keeps the shadow alive once the handle drops
+  auto& container = getMMContainer(*shadow);
+  Item* arr[1] = {shadow};
+  uint32_t added;
+  if constexpr (requires { container.addBatch(arr, arr + 1, true); }) {
+    added = container.addBatch(arr, arr + 1, true /* toWarm */);
+  } else {
+    added = container.add(*shadow) ? 1 : 0;
+  }
+  if (added != 1) {
+    sh.markNascent();
+    return; // dropped handle frees it
+  }
+  if (auto displaced = putShadow(it.getKey(), shadow)) {
+    // raced with another writer of the same key: the displaced copy is stale
+    stats_.numShadowInvalidates.inc();
+    freeClaimedShadow(std::move(displaced));
+  }
+  it.markNvmClean();
+  stats_.numShadowInserts.inc();
 }
 
 template <typename CacheTrait>

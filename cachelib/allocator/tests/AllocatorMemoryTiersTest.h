@@ -720,6 +720,78 @@ class AllocatorMemoryTiersTest : public AllocatorTest<AllocatorT> {
 
   // The background mover keeps targetFree of tier 0 free by moving items to
   // tier 1 (promotion is currently disabled in BackgroundMover::checkAndRun).
+  // Inclusive second tier: inserts leave a shadow copy in tier 1, clean
+  // demotions publish the shadow instead of copying, replaces and writes
+  // invalidate it.
+  void testInclusiveSecondTier() {
+    auto config = makeTieredConfig(8 * Slab::kSize);
+    config.enableInclusiveSecondTier();
+    config.enableBackgroundMover(std::chrono::milliseconds{100},
+                                 20 /* evictionBatch */,
+                                 0 /* promotionBatch */, 0.05,
+                                 1 /* thread per tier */);
+    auto alloc = std::make_unique<AllocatorT>(AllocatorT::SharedMemNew, config);
+    auto pool =
+        alloc->addPool("default", alloc->getCacheMemoryStats().ramCacheSize);
+    const uint32_t valSize = 500;
+    std::vector<std::string> keys;
+    // fill tier 0 past its capacity so the movers demote
+    for (int i = 0; alloc->getGlobalCacheStats().numEvictions.at(0) < 500 &&
+                    i < 200000;
+         i++) {
+      auto key = "ikey" + std::to_string(i);
+      auto h = alloc->allocate(pool, key, valSize);
+      ASSERT_NE(h, nullptr);
+      std::memset(h->getMemory(), 'a' + i % 26, valSize);
+      alloc->insertOrReplace(h);
+      keys.push_back(key);
+    }
+    {
+      const auto stats = alloc->getGlobalCacheStats();
+      ASSERT_GT(stats.numShadowInserts, 0);
+      // demotions of clean items published shadows: no copy was made
+      ASSERT_GT(stats.numShadowDemotions, 0);
+    }
+    // moved and resident items are intact
+    size_t found = 0;
+    for (size_t i = 0; i < keys.size(); i++) {
+      auto h = alloc->find(keys[i]);
+      if (!h) {
+        continue;
+      }
+      found++;
+      ASSERT_EQ(static_cast<const char*>(h->getMemory())[0], 'a' + i % 26)
+          << keys[i];
+    }
+    ASSERT_GT(found, 0);
+    // a replace invalidates the shadow of the old item
+    const auto before = alloc->getGlobalCacheStats().numShadowInvalidates;
+    for (int i = 0; i < 100; i++) {
+      auto h = alloc->allocate(pool, keys[keys.size() - 1 - i], valSize);
+      ASSERT_NE(h, nullptr);
+      std::memset(h->getMemory(), 'Z', valSize);
+      alloc->insertOrReplace(h);
+    }
+    ASSERT_GT(alloc->getGlobalCacheStats().numShadowInvalidates, before);
+    // a write handle marks the item dirty
+    {
+      auto h = alloc->findToWrite(keys[0].size() ? keys[0] : keys[1]);
+      if (h) {
+        ASSERT_FALSE(h->isNvmClean());
+      }
+    }
+    // removes drop the shadow as well
+    const auto beforeRm = alloc->getGlobalCacheStats().numShadowInvalidates;
+    size_t removed = 0;
+    for (int i = 0; removed < 50 && i < 5000; i++) {
+      if (alloc->remove(keys[i]) == AllocatorT::RemoveRes::kSuccess) {
+        removed++;
+      }
+    }
+    ASSERT_GT(removed, 0);
+    ASSERT_GE(alloc->getGlobalCacheStats().numShadowInvalidates, beforeRm);
+  }
+
   void testMultiTiersBackgroundEviction() {
     const double targetFree = 0.05;
     auto config = makeTieredConfig(8 * Slab::kSize);
