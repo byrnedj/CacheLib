@@ -311,26 +311,22 @@ class BatchPayloadCopier {
       return;
     }
     size_t i = 0;
-    size_t opIdx = 0;
     uint64_t submits = 0, fallbacks = 0;
-    auto& ops = tlOps();
     const size_t maxOps = maxBatchOps();
     while (i < dst_.size()) {
       const int n = static_cast<int>(std::min<size_t>(maxOps, dst_.size() - i));
       if (n >= 2 && !tlDsaDisabled()) {
-        if (opIdx == ops.size()) {
-          // movers live forever: the batches are reused, never freed
-          ops.push_back(dto_batch_create(static_cast<int>(maxOps)));
-        }
-        if (ops[opIdx] != nullptr &&
-            dto_submit_batch_copy(ops[opIdx], &dst_[i], &src_[i], &sizes_[i],
-                                  n, flags_) == DTO_ASYNC_SUBMITTED) {
-          inFlight_.push_back(
-              InFlight{ops[opIdx], opIdx, i, static_cast<size_t>(n)});
-          opIdx++;
+        dto_batch* op = acquireBatch();
+        if (op != nullptr &&
+            dto_submit_batch_copy(op, &dst_[i], &src_[i], &sizes_[i], n,
+                                  flags_) == DTO_ASYNC_SUBMITTED) {
+          inFlight_.push_back(InFlight{op, i, static_cast<size_t>(n)});
           submits++;
           i += n;
           continue;
+        }
+        if (op != nullptr) {
+          releaseBatch(op); // not submitted: reusable as is
         }
         fallbacks++;
       }
@@ -431,6 +427,7 @@ class BatchPayloadCopier {
             redone++;
           }
         }
+        releaseBatch(f.op);
         continue;
       }
       // timed out (or a submitted batch DTO no longer knows): copy here
@@ -439,13 +436,15 @@ class BatchPayloadCopier {
         cpuBytes += sizes_[f.start + j];
       }
       cpuCopies += f.count;
-      if (st == DTO_ASYNC_PENDING) {
+      if (st != DTO_ASYNC_PENDING) {
+        releaseBatch(f.op);
+      } else {
         // never reuse a timed-out batch: a late completion-record write
         // would alias with the next batch submitted through it, and
-        // dto_batch_reset/destroy would wait for it. Leak it and, after a
-        // few strikes, stop offering batches to the device at all.
+        // dto_batch_reset/destroy would wait for it. Leak it (it is not
+        // returned to the pool) and, after a few strikes, stop offering
+        // batches to the device at all.
         timeouts++;
-        tlOps()[f.opsIdx] = dto_batch_create(static_cast<int>(maxBatchOps()));
         const int strikes = ++tlTimeouts();
         if (strikes <= 3 || strikes % 100 == 0) {
           XLOGF(ERR,
@@ -499,7 +498,6 @@ class BatchPayloadCopier {
   unsigned int flags_{0};
   struct InFlight {
     dto_batch* op;
-    size_t opsIdx;
     size_t start;
     size_t count;
   };
@@ -527,10 +525,23 @@ class BatchPayloadCopier {
     static thread_local std::vector<dto_async_op*> ops;
     return ops;
   }
-  static std::vector<dto_batch*>& tlOps() {
-    static thread_local std::vector<dto_batch*> ops;
-    return ops;
+  // Idle batch objects of this thread. Movers live as long as the cache,
+  // so the batches are reused and never freed; a pool (rather than one
+  // batch per position) lets several copiers be in flight on one thread.
+  static std::vector<dto_batch*>& tlPool() {
+    static thread_local std::vector<dto_batch*> pool;
+    return pool;
   }
+  static dto_batch* acquireBatch() {
+    auto& pool = tlPool();
+    if (!pool.empty()) {
+      dto_batch* b = pool.back();
+      pool.pop_back();
+      return b;
+    }
+    return dto_batch_create(static_cast<int>(maxBatchOps()));
+  }
+  static void releaseBatch(dto_batch* b) { tlPool().push_back(b); }
   static int& tlTimeouts() {
     static thread_local int timeouts = 0;
     return timeouts;
@@ -2594,6 +2605,34 @@ class CacheAllocator : public CacheBase {
                                            unsigned int& searchTries);
   // similiar to the above method but returns a batch of evicted items
   // as a pair of vectors
+  // A demotion batch between its two phases. prepareDemoteBatch() picks the
+  // candidates, allocates their slots in the next tier, submits the payload
+  // copies and builds and links the new items; finishDemoteBatch() waits
+  // for the copies and publishes. Keeping the phases apart lets a mover
+  // prepare the next batch while the copies of this one are in flight.
+  struct DemoteBatch {
+    DemoteBatch(bool dsa, bool cacheControl, bool blockOnFault)
+        : copier(cacheControl, blockOnFault, false /* promotion */),
+          dsaBatch(dsa) {}
+    TierId tid{0};
+    PoolId pid{0};
+    ClassId cid{0};
+    std::vector<MoveData> evictionData;
+    std::vector<MoveData> removeData;
+    std::vector<MoveData> shadowData;
+    std::vector<void*> blankAllocs;
+    std::vector<Item*> newAllocs;
+    std::vector<WriteHandle> newHandles;
+    detail::BatchPayloadCopier copier;
+    const bool dsaBatch;
+  };
+  void prepareDemoteBatch(DemoteBatch& b,
+                          TierId tid,
+                          PoolId pid,
+                          ClassId cid,
+                          uint32_t batch);
+  std::vector<MoveData> finishDemoteBatch(DemoteBatch& b);
+
   std::vector<MoveData> getNextCandidates(TierId tid,
                                           PoolId pid,
                                           ClassId cid,
@@ -2934,53 +2973,84 @@ class CacheAllocator : public CacheBase {
     if (evictionBatch == 0) {
       return {0,0};
     }
-    auto evictionData = getNextCandidates(tid, pid, cid, evictionBatch);
-    //we now have a list of candidates and toRecycles, they should go back
-    //to the allocator and we will do this in batch to avoid AC lock contention
-    //note - for chained items - we can't do this in bulk
-    // Items that were moved to the next tier are still alive there: only
-    // their memory goes back to the allocator, in one batch. Items that were
-    // evicted go through releaseBackToAllocator() so that the remove
-    // callback, item destructor and eviction stats run as on the foreground
-    // eviction path.
-    std::vector<Item*> toRecycles;
-    std::vector<Item*> blankAllocs; //for promotion
-    size_t evictions = 0;
-    size_t idx = 0;
-    for (auto& data : evictionData) {
-      // toRecycle is nullptr on purpose: nothing reuses the memory here, so
-      // releaseBackToAllocator() has to free it instead of handing it back
-      if (data.chainedItem) {
-        XDCHECK(data.candidate->hasChainedItem());
-        XDCHECK(!data.moved);
-        releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
-                               false, nullptr);
-        (*stats_.chainedItemEvictions)[tid][pid][cid].inc();
-      } else {
-        XDCHECK_EQ(data.candidate, data.toRecycle);
-        evictions++;
-        if (!data.moved) {
+    // Recycles the memory of a finished demotion batch and promotes into
+    // the slots it leaves; returns {evictions, promotions}.
+    auto recycleAndPromote = [&](std::vector<MoveData>& evictionData,
+                                 size_t promoBatch)
+        -> std::pair<size_t, size_t> {
+      //we now have a list of candidates and toRecycles, they should go back
+      //to the allocator and we will do this in batch to avoid AC lock contention
+      //note - for chained items - we can't do this in bulk
+      // Items that were moved to the next tier are still alive there: only
+      // their memory goes back to the allocator, in one batch. Items that were
+      // evicted go through releaseBackToAllocator() so that the remove
+      // callback, item destructor and eviction stats run as on the foreground
+      // eviction path.
+      std::vector<Item*> toRecycles;
+      std::vector<Item*> blankAllocs; //for promotion
+      size_t evictions = 0;
+      size_t idx = 0;
+      for (auto& data : evictionData) {
+        // toRecycle is nullptr on purpose: nothing reuses the memory here, so
+        // releaseBackToAllocator() has to free it instead of handing it back
+        if (data.chainedItem) {
+          XDCHECK(data.candidate->hasChainedItem());
+          XDCHECK(!data.moved);
           releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
                                  false, nullptr);
-        } else if (idx < promotionBatch) {
-          blankAllocs.push_back(data.candidate);
+          (*stats_.chainedItemEvictions)[tid][pid][cid].inc();
         } else {
-          (*stats_.fragmentationSize)[tid][pid][cid].sub(
-              util::getFragmentation(*this, *data.candidate));
-          toRecycles.push_back(data.candidate);
+          XDCHECK_EQ(data.candidate, data.toRecycle);
+          evictions++;
+          if (!data.moved) {
+            releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
+                                   false, nullptr);
+          } else if (idx < promoBatch) {
+            blankAllocs.push_back(data.candidate);
+          } else {
+            (*stats_.fragmentationSize)[tid][pid][cid].sub(
+                util::getFragmentation(*this, *data.candidate));
+            toRecycles.push_back(data.candidate);
+          }
         }
+        idx++;
       }
-      idx++;
-    }
-    allocator_[tid]->freeBatch(toRecycles.begin(), toRecycles.end(), pid, cid);
-    (*stats_.regularItemEvictions)[tid][pid][cid].add(evictions);
+      allocator_[tid]->freeBatch(toRecycles.begin(), toRecycles.end(), pid, cid);
+      (*stats_.regularItemEvictions)[tid][pid][cid].add(evictions);
    
-    size_t promotions = 0;
-    promotionBatch = std::min(promotionBatch, blankAllocs.size());
-    if (promotionBatch > 0) {
-      promotions = getNextCandidatesPromotion(tid, pid, cid, promotionBatch, blankAllocs);
+      size_t promotions = 0;
+      promoBatch = std::min(promoBatch, blankAllocs.size());
+      if (promoBatch > 0) {
+        promotions = getNextCandidatesPromotion(tid, pid, cid, promoBatch, blankAllocs);
+      }
+      return {evictions, promotions};
+    };
+
+    // DSA batch movers, pipelined: split the request into two demotion
+    // batches and prepare the second (candidates, slots in the next tier,
+    // copy submission, headers, container links) while the copies of the
+    // first are in flight, then finish them in order. The copies of the
+    // second batch run during the first one's publish, recycling and
+    // promotion, so the mover hardly ever waits on the device.
+    const size_t half = evictionBatch / 2;
+    if (config_.backgroundDsaBatchMove && config_.backgroundDsaBatchPipeline &&
+        half >= 2) {
+      DemoteBatch first(true, config_.backgroundDsaCacheControlDemote,
+                        config_.backgroundDsaBlockOnFault);
+      DemoteBatch second(true, config_.backgroundDsaCacheControlDemote,
+                         config_.backgroundDsaBlockOnFault);
+      prepareDemoteBatch(first, tid, pid, cid, evictionBatch - half);
+      prepareDemoteBatch(second, tid, pid, cid, half);
+      const size_t promoFirst = promotionBatch - promotionBatch / 2;
+      auto dataFirst = finishDemoteBatch(first);
+      const auto r1 = recycleAndPromote(dataFirst, promoFirst);
+      auto dataSecond = finishDemoteBatch(second);
+      const auto r2 = recycleAndPromote(dataSecond, promotionBatch / 2);
+      return {r1.first + r2.first, r1.second + r2.second};
     }
-    return {evictions,promotions};
+
+    auto evictionData = getNextCandidates(tid, pid, cid, evictionBatch);
+    return recycleAndPromote(evictionData, promotionBatch);
   }
 
   // returns true if nvmcache is enabled and we should write this item to
@@ -5446,8 +5516,24 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
                                               PoolId pid,
                                               ClassId cid,
                                               uint32_t batch) {
-  std::vector<MoveData> evictionData;
-  std::vector<MoveData> removeData;
+  DemoteBatch b(config_.backgroundDsaBatchMove,
+                config_.backgroundDsaCacheControlDemote,
+                config_.backgroundDsaBlockOnFault);
+  prepareDemoteBatch(b, tid, pid, cid, batch);
+  return finishDemoteBatch(b);
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::prepareDemoteBatch(DemoteBatch& b,
+                                                    TierId tid,
+                                                    PoolId pid,
+                                                    ClassId cid,
+                                                    uint32_t batch) {
+  b.tid = tid;
+  b.pid = pid;
+  b.cid = cid;
+  auto& evictionData = b.evictionData;
+  auto& removeData = b.removeData;
   evictionData.reserve(batch);
   removeData.reserve(batch);
   bool lastTier = tid == getNumTiers() - 1;
@@ -5577,7 +5663,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   // second tier. Claim the shadow (whoever erases the map entry owns the
   // next step) and publish it below instead of allocating and copying.
   // Dirty candidates drop their stale shadow here and take the copy path.
-  std::vector<MoveData> shadowData;
+  auto& shadowData = b.shadowData;
   if (UNLIKELY(config_.inclusiveSecondTier) && !lastTier &&
       !evictionData.empty()) {
     shadowData.reserve(evictionData.size());
@@ -5598,9 +5684,9 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
     evictionData.erase(keep, evictionData.end());
   }
 
-  std::vector<void*> blankAllocs;
-  std::vector<Item*> newAllocs;
-  std::vector<WriteHandle> newHandles;
+  auto& blankAllocs = b.blankAllocs;
+  auto& newAllocs = b.newAllocs;
+  auto& newHandles = b.newHandles;
   blankAllocs.reserve(batch);
   newAllocs.reserve(batch);
   newHandles.reserve(batch);
@@ -5638,10 +5724,8 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   // copies payloads while the CPU constructs the headers and keys (disjoint
   // bytes of the same allocations), links the new items into the next
   // tier's MM container, and only the publish below waits for the data.
-  const bool dsaBatch = config_.backgroundDsaBatchMove;
-  detail::BatchPayloadCopier copier(config_.backgroundDsaCacheControlDemote,
-                                    config_.backgroundDsaBlockOnFault,
-                                    false /* promotion */);
+  const bool dsaBatch = b.dsaBatch;
+  auto& copier = b.copier;
   if (dsaBatch) {
     for (size_t i = 0; i < evictionData.size(); i++) {
       Item* candidate = evictionData[i].candidate;
@@ -5699,8 +5783,22 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
                         newAllocs[added]->toString(),newHandles[added]->toString()));
     }
   }
+}
+
+template <typename CacheTrait>
+std::vector<typename CacheAllocator<CacheTrait>::MoveData>
+CacheAllocator<CacheTrait>::finishDemoteBatch(DemoteBatch& b) {
+  const TierId tid = b.tid;
+  const PoolId pid = b.pid;
+  const ClassId cid = b.cid;
+  auto& evictionData = b.evictionData;
+  auto& removeData = b.removeData;
+  auto& shadowData = b.shadowData;
+  auto& newAllocs = b.newAllocs;
+  auto& newHandles = b.newHandles;
+  const bool dsaBatch = b.dsaBatch;
   if (dsaBatch) {
-    copier.wait();
+    b.copier.wait();
   }
   //3. copy item data - don't need to add in mmContainer (copies already submitted)
   for (int i = 0; i < evictionData.size(); i++) {
@@ -5756,7 +5854,7 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
     XDCHECK(ret);
     evictionData.push_back(std::move(removeData[i]));
   }
-  return evictionData;
+  return std::move(evictionData);
 }
 
 // 

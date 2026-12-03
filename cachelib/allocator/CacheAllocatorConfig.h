@@ -411,6 +411,14 @@ class CacheAllocatorConfig {
     return *this;
   }
 
+  // DSA batch movers: split each mover request into two demotion batches
+  // and prepare the second while the copies of the first are in flight
+  // (see traverseAndMoveItems), instead of waiting for each batch.
+  CacheAllocatorConfig& setBackgroundDsaBatchPipeline(bool enable) {
+    backgroundDsaBatchPipeline = enable;
+    return *this;
+  }
+
   // The device blocks on a page fault until the kernel has resolved it
   // (DTO_SUBMIT_BOF) instead of stopping the copy, which DTO then finishes
   // on the CPU. Only applies on work queues configured with
@@ -756,6 +764,8 @@ class CacheAllocatorConfig {
   bool backgroundDsaCacheControlPromote{false};
   // see setBackgroundDsaBlockOnFault
   bool backgroundDsaBlockOnFault{false};
+  // see setBackgroundDsaBatchPipeline
+  bool backgroundDsaBatchPipeline{false};
   // Inclusive second tier: an insert also places a shadow copy of the item
   // in the second tier (not hash-accessible, aging in the second tier's MM
   // container). A clean item is then demoted by publishing its shadow: no

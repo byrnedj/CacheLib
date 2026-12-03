@@ -397,6 +397,8 @@ struct CacheConfig : public JSONConfig {
   bool backgroundDsaCacheControlDemote{false};
   bool backgroundDsaCacheControlPromote{false};
   bool backgroundDsaBlockOnFault{false};
+  // prepare the next demotion batch while the DSA copies the current one
+  bool backgroundDsaBatchPipeline{false};
   bool inclusiveSecondTier{false};
   bool backgroundEvictionOnly{false};
   size_t backgroundEvictionOnlyTimeoutMs{1000};

@@ -741,6 +741,8 @@ Cache<Allocator>::Cache(const CacheConfig& config,
       config_.backgroundDsaCacheControlPromote);
   allocatorConfig_.setBackgroundDsaBlockOnFault(
       config_.backgroundDsaBlockOnFault);
+  allocatorConfig_.setBackgroundDsaBatchPipeline(
+      config_.backgroundDsaBatchPipeline);
   allocatorConfig_.enableInclusiveSecondTier(config_.inclusiveSecondTier);
   allocatorConfig_.setBackgroundEvictionOnly(
       config_.backgroundEvictionOnly,
