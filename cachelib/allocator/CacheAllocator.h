@@ -5118,7 +5118,20 @@ bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
   if (!skipAddInMMContainer) {
     // Adding the item to mmContainer has to succeed since no one can remove the
     // item
-    auto mmContainerAdded = getMMContainer(*newItemHdl).add(*newItemHdl);
+    auto& newContainer = getMMContainer(*newItemHdl);
+    bool mmContainerAdded = false;
+    [[maybe_unused]] Item* one[1] = {newItemHdl.getInternal()};
+    if constexpr (requires { newContainer.addBatchDemoted(one, one + 1); }) {
+      // an item evicted to the next tier on the allocation path enters that
+      // tier like the background movers' demotions
+      if (getNumTiers() > 1 && getTierId(*newItemHdl) > getTierId(oldItem)) {
+        mmContainerAdded = newContainer.addBatchDemoted(one, one + 1) == 1;
+      } else {
+        mmContainerAdded = newContainer.add(*newItemHdl);
+      }
+    } else {
+      mmContainerAdded = newContainer.add(*newItemHdl);
+    }
     XDCHECK(mmContainerAdded);
   }
 
@@ -5266,6 +5279,12 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
       bool promotable;
       if constexpr (requires { MMContainer::isPromotable(*candidate); }) {
         promotable = MMContainer::isPromotable(*candidate);
+        if (!promotable) {
+          // the iterator started at the head of the region that holds the
+          // promotable items and has left it: nothing further on qualifies,
+          // so do not walk the rest of the container under its lock
+          break;
+        }
       } else {
         promotable = candidate->isAccessed();
       }
@@ -5826,15 +5845,16 @@ void CacheAllocator<CacheTrait>::prepareDemoteBatch(DemoteBatch& b,
   //2. add in batch to mmContainer
   if (newAllocs.size() > 0) {
     auto& newMMContainer = getMMContainer(tid+1, pid, cid);
-    // a demoted item is neither a fresh insert nor eviction fodder: it goes
-    // to the Warm region when the container distinguishes one
+    // a demoted item was this tier's eviction candidate: a container that
+    // tells demotions apart links it where it keeps ageing, and where only
+    // an access in the next tier makes it a promotion candidate
     uint32_t added;
     if constexpr (requires {
-                    newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
-                                            true);
+                    newMMContainer.addBatchDemoted(newAllocs.begin(),
+                                                   newAllocs.end());
                   }) {
-      added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end(),
-                                      true /* toWarm */);
+      added = newMMContainer.addBatchDemoted(newAllocs.begin(),
+                                             newAllocs.end());
     } else {
       added = newMMContainer.addBatch(newAllocs.begin(), newAllocs.end());
     }
@@ -7442,8 +7462,8 @@ void CacheAllocator<CacheTrait>::insertShadowCopy(const WriteHandle& handle) {
   auto& container = getMMContainer(*shadow);
   Item* arr[1] = {shadow};
   uint32_t added;
-  if constexpr (requires { container.addBatch(arr, arr + 1, true); }) {
-    added = container.addBatch(arr, arr + 1, true /* toWarm */);
+  if constexpr (requires { container.addBatchDemoted(arr, arr + 1); }) {
+    added = container.addBatchDemoted(arr, arr + 1);
   } else {
     added = container.add(*shadow) ? 1 : 0;
   }

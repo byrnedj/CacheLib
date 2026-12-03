@@ -53,6 +53,50 @@ TEST_F(MM2QTest, AddBatchWarm) {
   ASSERT_EQ(c.getStats().size, 8);
 }
 
+// items demoted from the tier above enter at the Cold head and become
+// promotion candidates (Warm) only once they are accessed
+TEST_F(MM2QTest, AddBatchDemoted) {
+  MM2Q::Config config{};
+  config.lruRefreshTime = 0;
+  Container c(config, {});
+  std::vector<std::unique_ptr<Node>> nodes;
+  std::vector<Node*> batch;
+  for (int i = 0; i < 8; i++) {
+    nodes.emplace_back(new Node{i});
+    batch.push_back(nodes.back().get());
+  }
+  ASSERT_EQ(c.addBatchDemoted(batch.begin(), batch.end()), 8);
+  for (int i = 0; i < 8; i++) {
+    ASSERT_TRUE(nodes[i]->isInMMContainer());
+    ASSERT_EQ(c.getLruType(*nodes[i]), MM2Q::LruType::Cold) << i;
+    ASSERT_FALSE(Container::isPromotable(*nodes[i])) << i;
+  }
+  // the first one demoted is the first to be evicted
+  {
+    auto it = c.getEvictionIterator();
+    ASSERT_TRUE(it);
+    ASSERT_EQ(&*it, nodes[0].get());
+  }
+  ASSERT_TRUE(c.recordAccess(*nodes[3], AccessMode::kRead));
+  ASSERT_EQ(c.getLruType(*nodes[3]), MM2Q::LruType::Warm);
+  ASSERT_TRUE(Container::isPromotable(*nodes[3]));
+  // the promotion iterator yields the accessed item and then leaves the
+  // promotable region
+  Node* firstCandidate = nullptr;
+  bool nextPromotable = true;
+  c.withPromotionIterator([&](auto&& it) {
+    if (!it) {
+      return;
+    }
+    firstCandidate = it.get();
+    ++it;
+    nextPromotable = it && Container::isPromotable(*it.get());
+  });
+  ASSERT_EQ(firstCandidate, nodes[3].get());
+  ASSERT_FALSE(nextPromotable);
+  ASSERT_EQ(c.getStats().size, 8);
+}
+
 TEST_F(MM2QTest, RemoveWithSmallQueues) {
   MM2Q::Config config{};
   config.coldSizePercent = 10;

@@ -461,8 +461,13 @@ class MM2Q {
     //          is unchanged.
     bool add(T& node) noexcept;
 
+    // where a node enters the container: a fresh insert (Hot head), an item
+    // promoted from the tier below (Warm tail) or an item demoted from the
+    // tier above (Cold head)
+    enum class AddAt : uint8_t { kHot, kWarmTail, kColdHead };
+
     // helper function to add the node under the container lock
-    void addNodeLocked(T& node, const Time& currTime, bool toWarm = false);
+    void addNodeLocked(T& node, const Time& currTime, AddAt at = AddAt::kHot);
 
     // adds the given nodes into the container and marks each as being present
     // in the container. The nodes are added to the head of the lru.
@@ -472,6 +477,19 @@ class MM2Q {
     //          expected nodes have been added.
     template <typename It>
     uint32_t addBatch(It begin, It end, bool toWarm = false) noexcept;
+
+    // adds nodes that the tier above demoted (its eviction candidates). They
+    // enter at the Cold head: they keep ageing towards this tier's eviction
+    // end, and only an access in this tier moves one to Warm, where the
+    // promotion iterator finds it.
+    //
+    // @return  number of nodes added
+    template <typename It>
+    uint32_t addBatchDemoted(It begin, It end) noexcept;
+
+    // adds the nodes at the given position under one hold of the lock
+    template <typename It>
+    uint32_t addBatchAt(It begin, It end, AddAt at) noexcept;
 
     // removes the node from the lru and sets it previous and next to nullptr.
     //
@@ -518,10 +536,11 @@ class MM2Q {
     template <typename F>
     void withPromotionIterator(F&& f);
 
-    // Promotion candidacy for a multi-tier cache: the promotion iterator
-    // starts at the Warm head, which is ordered by recency of access (see
-    // addNodeLocked and withPromotionIterator), so being in Warm is the
-    // signal. MM2Q cannot use Item::isAccessed(): that flag aliases the
+    // Promotion candidacy for a multi-tier cache: an item is in Warm of a
+    // lower tier only if it was accessed there (demotions enter at the Cold
+    // head, see addBatchDemoted) or came up from the tier below it, so being
+    // in Warm is the signal, and the promotion iterator starts at the Warm
+    // head. MM2Q cannot use Item::isAccessed(): that flag aliases the
     // tail-tracking flag here.
     static bool isPromotable(const T& node) noexcept {
       return !node.template isFlagSet<RefFlags::kMMFlag0>() &&
@@ -927,18 +946,27 @@ bool MM2Q::Container<T, HookPtr>::add(T& node) noexcept {
 template <typename T, MM2Q::Hook<T> T::*HookPtr>
 void MM2Q::Container<T, HookPtr>::addNodeLocked(T& node,
                                                 const Time& currTime,
-                                                bool toWarm) {
+                                                AddAt at) {
   XDCHECK(!node.isInMMContainer());
-  if (toWarm) {
-    // Items another tier hands over (demotions and promotions) belong in
-    // Warm: they are neither fresh inserts (Hot) nor eviction fodder yet.
-    // They enter at the TAIL: an access moves an item to the Warm head, so
-    // the head end of Warm stays ordered by recency of access and serves as
-    // the promotion source, while untouched hand-overs drift to Cold.
+  if (at == AddAt::kWarmTail) {
+    // An item promoted from the tier below was used there: it is neither a
+    // fresh insert (Hot) nor eviction fodder yet. It enters at the Warm
+    // TAIL: an access moves it to the Warm head, an untouched one is the
+    // first to drift to Cold.
     unmarkHot(node);
     unmarkCold(node);
     unmarkTail(node);
     lru_.getList(LruType::Warm).linkAtTail(node);
+  } else if (at == AddAt::kColdHead) {
+    // An item demoted from the tier above was that tier's eviction
+    // candidate. In Warm it would be a promotion candidate without ever
+    // being used here, and the movers would carry it back up; so it enters
+    // at the Cold head, keeps ageing towards this tier's eviction end, and
+    // an access moves it to Warm (recordAccess).
+    unmarkHot(node);
+    markCold(node);
+    unmarkTail(node);
+    lru_.getList(LruType::Cold).linkAtHead(node);
   } else {
     markHot(node);
     unmarkCold(node);
@@ -956,15 +984,30 @@ template <typename It>
 uint32_t MM2Q::Container<T, HookPtr>::addBatch(It begin,
                                                It end,
                                                bool toWarm) noexcept {
+  return addBatchAt(begin, end, toWarm ? AddAt::kWarmTail : AddAt::kHot);
+}
+
+template <typename T, MM2Q::Hook<T> T::*HookPtr>
+template <typename It>
+uint32_t MM2Q::Container<T, HookPtr>::addBatchDemoted(It begin,
+                                                      It end) noexcept {
+  return addBatchAt(begin, end, AddAt::kColdHead);
+}
+
+template <typename T, MM2Q::Hook<T> T::*HookPtr>
+template <typename It>
+uint32_t MM2Q::Container<T, HookPtr>::addBatchAt(It begin,
+                                                 It end,
+                                                 AddAt at) noexcept {
   const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
-  return lruMutex_->lock_combine([this, begin, end, currTime, toWarm]() {
+  return lruMutex_->lock_combine([this, begin, end, currTime, at]() {
     uint32_t i = 0;
     for (auto itr = begin; itr != end; itr++) {
       T* node = *itr;
       if (node->isInMMContainer()) {
         return i;
       }
-      addNodeLocked(*node, currTime, toWarm);
+      addNodeLocked(*node, currTime, at);
       i++;
     }
     return i;
@@ -990,11 +1033,11 @@ void MM2Q::Container<T, HookPtr>::withEvictionIterator(F&& fun) {
 }
 
 // Returns an iterator from the head of the Warm queue: the most recently
-// accessed items live there (an access moves an item to the Warm head), and
-// items handed over from the tier above also enter at the Warm head but are
-// not accessed yet, so a promotion candidate filter on isAccessed() picks
-// the reused ones. The Hot queue holds fresh inserts, which a lower tier of
-// a multi-tier cache does not receive.
+// accessed items live there (an access moves an item to the Warm head).
+// Items demoted from the tier above enter at the Cold head instead
+// (addBatchDemoted), so in a lower tier everything in Warm was used there.
+// The Hot queue holds fresh inserts, which a lower tier of a multi-tier
+// cache does not receive.
 template <typename T, MM2Q::Hook<T> T::* HookPtr>
 template <typename F>
 void MM2Q::Container<T, HookPtr>::withPromotionIterator(F&& fun) {
