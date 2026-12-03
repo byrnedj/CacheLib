@@ -36,6 +36,10 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -472,15 +476,22 @@ class BatchPayloadCopier {
   }
 
   // Operations per DSA batch descriptor. A batch larger than the work
-  // queue's max_batch_size is refused by DTO and copied on the CPU, so this
-  // must not exceed it: CACHELIB_DSA_MAX_BATCH (default 64, the limit of
-  // older DTO releases; at most DTO_BATCH_MAX).
+  // queue's max_batch_size is refused by DTO and copied on the CPU, so
+  // larger mover batches are split at this size. CACHELIB_DSA_MAX_BATCH
+  // sets it; otherwise it is the smallest max_batch_size of the enabled
+  // user work queues (those in DTO_WQ_LIST when that is set), or 64 when
+  // none can be read. At most DTO_BATCH_MAX.
   static size_t maxBatchOps() {
 #ifdef CACHELIB_BUILD_WITH_DTO
     static const size_t v = [] {
-      size_t n = 64;
+      size_t n = 0;
       if (const char* e = std::getenv("CACHELIB_DSA_MAX_BATCH")) {
         n = std::strtoul(e, nullptr, 10);
+      } else {
+        n = wqMaxBatchSize();
+      }
+      if (n == 0) {
+        n = 64;
       }
       return std::min<size_t>(std::max<size_t>(n, 2), DTO_BATCH_MAX);
     }();
@@ -488,6 +499,48 @@ class BatchPayloadCopier {
 #else
     return 64;
 #endif
+  }
+
+  // smallest max_batch_size of the enabled user work queues DTO may use;
+  // 0 when none can be read
+  static size_t wqMaxBatchSize() {
+    auto readFirstLine = [](const std::string& path) {
+      std::string line;
+      std::ifstream in(path);
+      if (in) {
+        std::getline(in, line);
+      }
+      return line;
+    };
+    std::string wanted;
+    if (const char* e = std::getenv("DTO_WQ_LIST")) {
+      wanted = std::string(";") + e + ";";
+    }
+    size_t smallest = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator
+             it("/sys/bus/dsa/devices", ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+      const std::string name = it->path().filename().string();
+      if (name.rfind("wq", 0) != 0) {
+        continue;
+      }
+      if (!wanted.empty() && wanted.find(";" + name + ";") == std::string::npos) {
+        continue;
+      }
+      const std::string dir = it->path().string();
+      if (readFirstLine(dir + "/state") != "enabled" ||
+          readFirstLine(dir + "/type") != "user") {
+        continue;
+      }
+      const size_t n = std::strtoul(
+          readFirstLine(dir + "/max_batch_size").c_str(), nullptr, 10);
+      if (n > 0 && (smallest == 0 || n < smallest)) {
+        smallest = n;
+      }
+    }
+    return smallest;
   }
 
  private:
