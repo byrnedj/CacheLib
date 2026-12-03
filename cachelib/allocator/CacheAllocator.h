@@ -3731,6 +3731,8 @@ ShmSegmentOpts CacheAllocator<CacheTrait>::createShmCacheOpts(TierId tid) {
     throw std::invalid_argument("CacheLib only supports two memory tiers");
   }
   opts.memBindNumaNodes = config_.memoryTierConfigs[tid].getMemBind();
+  opts.memBindNumaBalancing =
+      config_.memoryTierConfigs[tid].getMemBindNumaBalancing();
   applyHugePageOpts(opts, config_.hugePageSize);
   return opts;
 }

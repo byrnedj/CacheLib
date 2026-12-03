@@ -197,6 +197,9 @@ struct ShmSegmentOpts {
   bool readOnly{false};
   size_t alignment{1}; // alignment for mapping.
   NumaBitMask memBindNumaNodes;
+  // bind with MPOL_F_NUMA_BALANCING: the kernel keeps migrating pages between
+  // the bound nodes (NUMA balancing; on tiered memory, promotion)
+  bool memBindNumaBalancing{false};
 
   explicit ShmSegmentOpts(PageSize p) : pageSize(std::move(p)) {}
   explicit ShmSegmentOpts(PageSize p, bool ro)

@@ -27,6 +27,10 @@
 
 #include "cachelib/common/Utils.h"
 
+#ifndef MPOL_F_NUMA_BALANCING
+#define MPOL_F_NUMA_BALANCING (1 << 13)
+#endif
+
 #ifndef SHM_LOCK
 #warning "SHM_LOCK not defined"
 #define SHM_LOCK 0
@@ -287,6 +291,20 @@ void SysVShmSegment::unMap(void* addr) const { detail::shmDtImpl(addr); }
 void SysVShmSegment::memBind(void* addr) const {
   if (opts_.memBindNumaNodes.empty()) {
     return;
+  }
+  if (opts_.memBindNumaBalancing) {
+    // NUMA balancing skips a mapping with a plain MPOL_BIND policy, so on
+    // tiered memory its pages can be demoted but never promoted. With this
+    // flag the kernel keeps balancing between the nodes of the mask.
+    try {
+      detail::mbindImpl(addr, getSize(), MPOL_BIND | MPOL_F_NUMA_BALANCING,
+                        opts_.memBindNumaNodes, 0);
+      return;
+    } catch (const std::system_error& e) {
+      XLOGF(WARN,
+            "mbind with MPOL_F_NUMA_BALANCING failed ({}): binding without it",
+            e.what());
+    }
   }
   detail::mbindImpl(addr, getSize(), MPOL_BIND, opts_.memBindNumaNodes, 0);
 }

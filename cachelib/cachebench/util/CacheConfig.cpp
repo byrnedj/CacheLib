@@ -354,8 +354,9 @@ MemoryMonitor::Config CacheConfig::getMemoryMonitorConfig() const {
 MemoryTierConfig::MemoryTierConfig(const folly::dynamic& configJson) {
   JSONSetVal(configJson, ratio);
   JSONSetVal(configJson, memBindNodes);
+  JSONSetVal(configJson, memBindNumaBalancing);
 
-  checkCorrectSize<MemoryTierConfig, 40>();
+  checkCorrectSize<MemoryTierConfig, 48>();
 }
 } // namespace cachebench
 } // namespace cachelib

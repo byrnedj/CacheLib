@@ -46,6 +46,16 @@ class MemoryTierCacheConfig {
 
   const NumaBitMask& getMemBind() const noexcept { return numaNodes; }
 
+  // Bind with MPOL_F_NUMA_BALANCING: the kernel keeps migrating the tier's
+  // pages between the bound nodes (NUMA balancing; on tiered memory that is
+  // what allows promotion). SysV segments only.
+  MemoryTierCacheConfig& setMemBindNumaBalancing(bool enable) {
+    numaBalancing = enable;
+    return *this;
+  }
+
+  bool getMemBindNumaBalancing() const noexcept { return numaBalancing; }
+
   size_t calculateTierSize(size_t totalCacheSize, size_t partitionNum) const {
     // TODO: Call this method when tiers are enabled in allocator
     // to calculate tier sizes in bytes.
@@ -72,6 +82,9 @@ class MemoryTierCacheConfig {
 
   // Numa node(s) to bind the tier
   NumaBitMask numaNodes;
+
+  // bind with MPOL_F_NUMA_BALANCING
+  bool numaBalancing{false};
 
   // TODO: introduce a container for tier settings when adding support for
   // file-mapped memory

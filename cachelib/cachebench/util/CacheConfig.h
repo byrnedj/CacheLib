@@ -80,6 +80,7 @@ struct MemoryTierConfig : public JSONConfig {
     MemoryTierCacheConfig config = MemoryTierCacheConfig::fromShm();
     config.setRatio(ratio);
     config.setMemBind(NumaBitMask(memBindNodes));
+    config.setMemBindNumaBalancing(memBindNumaBalancing);
     return config;
   }
 
@@ -87,6 +88,9 @@ struct MemoryTierConfig : public JSONConfig {
   size_t ratio{0};
   // Allocate memory only from specified NUMA nodes
   std::string memBindNodes;
+  // Bind with MPOL_F_NUMA_BALANCING: the kernel may migrate the tier's pages
+  // between the bound nodes (needed for promotion on tiered memory)
+  bool memBindNumaBalancing{false};
 };
 
 struct NavyArenaConfig : public JSONConfig {
