@@ -249,19 +249,46 @@ class BatchPayloadCopier {
   }
   void submit() {
 #ifdef CACHELIB_BUILD_WITH_DTO
+    // CACHELIB_DSA_SINGLE_OPS=1 submits each copy as its own COPY_CRC
+    // descriptor (dto_submit_memcpy_crc) instead of one BATCH descriptor:
+    // batch descriptors destined for far memory have been seen to never
+    // complete on some platforms while single descriptors do.
+    if (useSingleOps()) {
+      auto& sops = tlSingleOps();
+      for (size_t i = 0; i < dst_.size(); i++) {
+        if (!tlDsaDisabled()) {
+          if (singleInFlight_.size() == sops.size()) {
+            sops.push_back(new dto_async_op());
+          }
+          dto_async_op* op = sops[singleInFlight_.size()];
+          if (op != nullptr &&
+              (useMemmoveOp()
+                   ? dto_submit_memcpy(op, dst_[i], src_[i], sizes_[i], 0)
+                   : dto_submit_memcpy_crc(op, dst_[i], src_[i], sizes_[i],
+                                           0)) == DTO_ASYNC_SUBMITTED) {
+            singleInFlight_.push_back(SingleInFlight{op, i});
+            continue;
+          }
+        }
+        std::memcpy(dst_[i], src_[i], sizes_[i]);
+      }
+      return;
+    }
     size_t i = 0;
     size_t opIdx = 0;
-    static thread_local std::vector<dto_batch_op*> ops;
+    auto& ops = tlOps();
     while (i < dst_.size()) {
       const int n = static_cast<int>(
           std::min<size_t>(DTO_BATCH_MAX, dst_.size() - i));
-      if (n >= 2) {
+      if (n >= 2 && !tlDsaDisabled()) {
         if (opIdx == ops.size()) {
           ops.push_back(dto_batch_op_new()); // movers live forever
         }
-        if (dto_submit_batch_copy(ops[opIdx], &dst_[i], &src_[i], &sizes_[i],
+        if (ops[opIdx] != nullptr &&
+            dto_submit_batch_copy(ops[opIdx], &dst_[i], &src_[i], &sizes_[i],
                                   n) == DTO_ASYNC_SUBMITTED) {
-          inFlight_.push_back(ops[opIdx]);
+          inFlight_.push_back(
+              InFlight{ops[opIdx], opIdx, i, static_cast<size_t>(n)});
           opIdx++;
           i += n;
           continue;
@@ -280,9 +307,76 @@ class BatchPayloadCopier {
   }
   void wait() {
 #ifdef CACHELIB_BUILD_WITH_DTO
-    for (auto* op : inFlight_) {
-      while (dto_batch_poll(op) == DTO_ASYNC_PENDING) {
+    for (auto& s : singleInFlight_) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      int st = DTO_ASYNC_PENDING;
+      while ((st = dto_async_poll(s.op)) == DTO_ASYNC_PENDING &&
+             std::chrono::steady_clock::now() < deadline) {
         folly::asm_volatile_pause();
+      }
+      if (st != DTO_ASYNC_DONE) {
+        // failed or timed out: redo on the CPU. A timed-out op is poisoned
+        // (late completion-record write would alias its next use).
+        std::memcpy(dst_[s.idx], src_[s.idx], sizes_[s.idx]);
+        if (st == DTO_ASYNC_PENDING) {
+          auto& sops = tlSingleOps();
+          for (auto& p : sops) {
+            if (p == s.op) {
+              p = new dto_async_op();
+              break;
+            }
+          }
+          const int strikes = ++tlTimeouts();
+          if (strikes <= 3 || strikes % 100 == 0) {
+            XLOGF(ERR, "DSA single-op copy timed out ({} on this thread)",
+                  strikes);
+          }
+          if (strikes >= kMaxDsaTimeouts) {
+            tlDsaDisabled() = true;
+          }
+        }
+      }
+    }
+    singleInFlight_.clear();
+    for (auto& f : inFlight_) {
+      // a healthy DSA batch completes in well under a millisecond; a batch
+      // whose completion never arrives (e.g. the device cannot write the
+      // completion record for this memory) would spin forever, so bound the
+      // wait and redo the copies on the CPU. Sources are still alive here
+      // (freed only after publish) and the device writes payload data
+      // before the completion record, so a redo is idempotent.
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      bool done = false;
+      while (dto_batch_poll(f.op) != DTO_ASYNC_PENDING
+                 ? (done = true)
+                 : std::chrono::steady_clock::now() < deadline) {
+        if (done) {
+          break;
+        }
+        folly::asm_volatile_pause();
+      }
+      if (!done) {
+        for (size_t j = 0; j < f.count; j++) {
+          std::memcpy(dst_[f.start + j], src_[f.start + j],
+                      sizes_[f.start + j]);
+        }
+        // never reuse a timed-out op: a late completion-record write would
+        // alias with the next batch submitted through it. Leak it and, after
+        // a few strikes, stop offering batches to the device at all.
+        tlOps()[f.opsIdx] = dto_batch_op_new();
+        const int strikes = ++tlTimeouts();
+        if (strikes <= 3 || strikes % 100 == 0) {
+          XLOGF(ERR,
+                "DSA batch copy timed out ({} on this thread); copies redone "
+                "on the CPU{}",
+                strikes, strikes >= kMaxDsaTimeouts ? ", disabling DSA batches"
+                                                    : "");
+        }
+        if (strikes >= kMaxDsaTimeouts) {
+          tlDsaDisabled() = true;
+        }
       }
     }
     inFlight_.clear();
@@ -296,7 +390,49 @@ class BatchPayloadCopier {
   std::vector<void*> dst_, src_;
   std::vector<size_t> sizes_;
 #ifdef CACHELIB_BUILD_WITH_DTO
-  std::vector<dto_batch_op*> inFlight_;
+  struct InFlight {
+    dto_batch_op* op;
+    size_t opsIdx;
+    size_t start;
+    size_t count;
+  };
+  struct SingleInFlight {
+    dto_async_op* op;
+    size_t idx;
+  };
+  static constexpr int kMaxDsaTimeouts = 8;
+  static bool useMemmoveOp() {
+    static const bool v = [] {
+      const char* e = std::getenv("CACHELIB_DSA_MEMMOVE_OP");
+      return e != nullptr && e[0] == '1';
+    }();
+    return v;
+  }
+  static bool useSingleOps() {
+    static const bool v = [] {
+      const char* e = std::getenv("CACHELIB_DSA_SINGLE_OPS");
+      return e != nullptr && e[0] == '1';
+    }();
+    return v;
+  }
+  static std::vector<dto_async_op*>& tlSingleOps() {
+    static thread_local std::vector<dto_async_op*> ops;
+    return ops;
+  }
+  static std::vector<dto_batch_op*>& tlOps() {
+    static thread_local std::vector<dto_batch_op*> ops;
+    return ops;
+  }
+  static int& tlTimeouts() {
+    static thread_local int timeouts = 0;
+    return timeouts;
+  }
+  static bool& tlDsaDisabled() {
+    static thread_local bool disabled = false;
+    return disabled;
+  }
+  std::vector<InFlight> inFlight_;
+  std::vector<SingleInFlight> singleInFlight_;
 #endif
 };
 

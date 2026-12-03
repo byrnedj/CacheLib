@@ -47,7 +47,7 @@ void LogEventStream::event(uint32_t index,
 std::string LogEventStream::format() const {
   std::string rv;
   rv.append("Inconsistency detected:\n");
-  constexpr folly::StringPiece kFormat = "{:<8}{:<8}{:<18}{:<12}{:<12}{}\n";
+  constexpr std::string_view kFormat = "{:<8}{:<8}{:<18}{:<12}{:<12}{}\n";
   rv.append(fmt::format(fmt::runtime(kFormat), "Index", "Other", "Time",
                         "Thread ID", "Operation", "Value"));
   for (uint32_t i = 0; i < count_; i++) {

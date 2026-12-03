@@ -279,3 +279,18 @@ class CACHELIB_PACKED_ATTR KAllocation {
 };
 } // namespace cachelib
 } // namespace facebook
+
+// Formatter for KAllocation::Key (a folly::StringPiece subclass). fmt 10 no
+// longer formats it implicitly, so format it as the string_view it wraps.
+namespace fmt {
+template <>
+struct formatter<facebook::cachelib::KAllocation::Key>
+    : formatter<string_view> {
+  template <typename FormatContext>
+  auto format(const facebook::cachelib::KAllocation::Key& k,
+              FormatContext& ctx) const {
+    return formatter<string_view>::format(
+        string_view(k.data(), k.size()), ctx);
+  }
+};
+} // namespace fmt
