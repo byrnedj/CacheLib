@@ -413,7 +413,8 @@ class CacheAllocatorConfig {
 
   // DSA batch movers: split each mover request into two demotion batches
   // and prepare the second while the copies of the first are in flight
-  // (see traverseAndMoveItems), instead of waiting for each batch.
+  // (see traverseAndMoveItems), instead of waiting for each batch. On by
+  // default; only takes effect with backgroundDsaBatchMove.
   CacheAllocatorConfig& setBackgroundDsaBatchPipeline(bool enable) {
     backgroundDsaBatchPipeline = enable;
     return *this;
@@ -765,7 +766,7 @@ class CacheAllocatorConfig {
   // see setBackgroundDsaBlockOnFault
   bool backgroundDsaBlockOnFault{false};
   // see setBackgroundDsaBatchPipeline
-  bool backgroundDsaBatchPipeline{false};
+  bool backgroundDsaBatchPipeline{true};
   // Inclusive second tier: an insert also places a shadow copy of the item
   // in the second tier (not hash-accessible, aging in the second tier's MM
   // container). A clean item is then demoted by publishing its shadow: no
