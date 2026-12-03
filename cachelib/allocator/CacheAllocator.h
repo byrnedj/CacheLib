@@ -403,12 +403,22 @@ class BatchPayloadCopier {
       // wait and redo the copies on the CPU. Sources are still alive here
       // (freed only after publish) and the device writes payload data
       // before the completion record, so a redo is idempotent.
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      // The clock is read once per kClockEvery polls: the bound only has to
+      // catch a batch that never completes, and reading the clock on every
+      // poll cost as much as the polling itself.
+      std::chrono::steady_clock::time_point deadline{};
+      uint32_t polls = 0;
       int st = DTO_ASYNC_PENDING;
-      while ((st = dto_batch_poll(f.op)) == DTO_ASYNC_PENDING &&
-             std::chrono::steady_clock::now() < deadline) {
+      while ((st = dto_batch_poll(f.op)) == DTO_ASYNC_PENDING) {
         folly::asm_volatile_pause();
+        if ((++polls % kClockEvery) == 0) {
+          const auto now = std::chrono::steady_clock::now();
+          if (polls == kClockEvery) {
+            deadline = now + std::chrono::seconds(2);
+          } else if (now >= deadline) {
+            break;
+          }
+        }
       }
       if (st == DTO_ASYNC_DONE) {
         // every member is complete: status 1 marks the ones the device did,
@@ -498,6 +508,7 @@ class BatchPayloadCopier {
     size_t idx;
   };
   static constexpr int kMaxDsaTimeouts = 8;
+  static constexpr uint32_t kClockEvery = 4096;
   static bool useMemmoveOp() {
     static const bool v = [] {
       const char* e = std::getenv("CACHELIB_DSA_MEMMOVE_OP");
