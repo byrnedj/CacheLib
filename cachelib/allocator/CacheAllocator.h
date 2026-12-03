@@ -3006,6 +3006,10 @@ class CacheAllocator : public CacheBase {
             releaseBackToAllocator(*data.candidate, RemoveContext::kEviction,
                                    false, nullptr);
           } else if (idx < promoBatch) {
+            // the slot is reused by a promoted item or freed: either way the
+            // demoted item's fragmentation leaves this tier
+            (*stats_.fragmentationSize)[tid][pid][cid].sub(
+                util::getFragmentation(*this, *data.candidate));
             blankAllocs.push_back(data.candidate);
           } else {
             (*stats_.fragmentationSize)[tid][pid][cid].sub(
@@ -5180,6 +5184,11 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
 
   auto& mmContainer = getMMContainer(tid+1, pid, cid);
   if (mmContainer.size() < batch) {
+    // nothing to promote from: the slots that were kept for promotion go
+    // back to the allocator (they used to leak here)
+    allocator_[tid]->freeBatch(blankAllocs.begin(), blankAllocs.end(), pid,
+                               cid);
+    blankAllocs.clear();
     return 0;
   }
   unsigned int maxSearchTries = batch*4;
@@ -5220,7 +5229,7 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
 
   if (candidates.size() < batch) {
     unsigned int toErase = batch - candidates.size();
-    (*stats_.regularItemEvictions)[tid][pid][cid].add(toErase);
+    // the caller already counted these slots as evictions of this tier
     allocator_[tid]->freeBatch(blankAllocs.end()-toErase, blankAllocs.end(), pid, cid);
     blankAllocs.erase(blankAllocs.end()-toErase, blankAllocs.end());
     if (candidates.size() == 0) {
