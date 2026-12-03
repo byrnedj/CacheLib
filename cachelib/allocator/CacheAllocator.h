@@ -3398,6 +3398,13 @@ class CacheAllocator : public CacheBase {
   // a map of move locks for each shard
   std::vector<MoveLock> moveLock_;
 
+  // Number of readers currently parked on a moving item (all shards). While
+  // it is zero wakeUpWaiters() has nothing to find and returns without
+  // hashing the key or taking the shard lock; see
+  // tryGetHandleWithWaitContextForMovingItem() for why that is safe.
+  alignas(folly::hardware_destructive_interference_size)
+      std::atomic<uint64_t> numMoveWaitersPending_{0};
+
   // time when the ram cache was first created
   const uint32_t cacheCreationTime_{0};
 
@@ -4866,8 +4873,18 @@ bool CacheAllocator<CacheTrait>::tryGetHandleWithWaitContextForMovingItem(
   {
     auto lock = acquireMoveLockForShard(shard);
 
+    // Announce the waiter before looking at the item. A mover clears the
+    // moving state first and reads the counter afterwards (wakeUpWaiters),
+    // so with both sides ordered store-then-load at least one sees the
+    // other: either the mover finds the counter non-zero and takes the lock
+    // (it then finds this waiter, which is added before the lock is
+    // released), or the item is no longer moving here and we back out.
+    numMoveWaitersPending_.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
     // item might have been evicted or moved before the lock was acquired
     if (!item.isMoving()) {
+      numMoveWaitersPending_.fetch_sub(1, std::memory_order_seq_cst);
       return false;
     }
 
@@ -4886,6 +4903,15 @@ bool CacheAllocator<CacheTrait>::tryGetHandleWithWaitContextForMovingItem(
 template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::wakeUpWaiters(folly::StringPiece key,
                                                WriteHandle handle) {
+  // Callers clear the item's moving state (unmarkMoving, the switch to
+  // marked-for-eviction, resetForMove) before calling this. The fence
+  // orders that store before the load below, so a reader that could still
+  // register sees the item not moving and backs out, and a reader that
+  // registered earlier is counted here.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (numMoveWaitersPending_.load(std::memory_order_seq_cst) == 0) {
+    return;
+  }
   std::unique_ptr<MoveCtx> ctx;
   auto shard = getShardForKey(key);
   auto& movesMap = getMoveMapForShard(shard);
@@ -4896,6 +4922,8 @@ void CacheAllocator<CacheTrait>::wakeUpWaiters(folly::StringPiece key,
   }
 
   if (ctx) {
+    numMoveWaitersPending_.fetch_sub(ctx->numWaiters(),
+                                     std::memory_order_seq_cst);
     ctx->setItemHandle(std::move(handle));
   }
 }
