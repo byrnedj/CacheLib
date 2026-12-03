@@ -41,6 +41,18 @@ namespace facebook {
 namespace cachelib {
 namespace navy {
 
+namespace {
+// The counters are read by the stats getters in every build, so they are
+// defined outside the DTO-only code (they stay zero without DTO).
+// 6.1/6.2 checksum ops and 6.3 copy-out: how much of the wait is spent spinning
+std::atomic<uint64_t> gCsumOps{0}, gCsumYields{0}, gCsumPolls{0}, gCsumWaitUs{0};
+std::atomic<uint64_t> gCopyOps{0}, gCopyYields{0}, gCopyPolls{0}, gCopyWaitUs{0};
+std::atomic<uint64_t> gCsumBlocks{0}, gCopyBlocks{0}, gLargeBlocks{0};
+// Device failures redone on the CPU. Without these the only evidence of a
+// dead accelerator is DTO's per-op stderr line: the results stay correct.
+std::atomic<uint64_t> gCsumFallbacks{0}, gCopyFallbacks{0}, gLargeFallbacks{0};
+} // namespace
+
 #ifdef CACHELIB_BUILD_WITH_DTO
 namespace {
 // Storage for the one-shot op used by copyWithOffload(). It lives for the
@@ -74,13 +86,6 @@ unsigned int dtoFlags(bool cacheControl) {
  * the life of the process. The read is a single load. */
 bool dtoWaitBlocks() { return dto_wait_blocks() != 0; }
 
-// 6.1/6.2 checksum ops and 6.3 copy-out: how much of the wait is spent spinning
-std::atomic<uint64_t> gCsumOps{0}, gCsumYields{0}, gCsumPolls{0}, gCsumWaitUs{0};
-std::atomic<uint64_t> gCopyOps{0}, gCopyYields{0}, gCopyPolls{0}, gCopyWaitUs{0};
-std::atomic<uint64_t> gCsumBlocks{0}, gCopyBlocks{0}, gLargeBlocks{0};
-// Device failures redone on the CPU. Without these the only evidence of a
-// dead accelerator is DTO's per-op stderr line: the results stay correct.
-std::atomic<uint64_t> gCsumFallbacks{0}, gCopyFallbacks{0}, gLargeFallbacks{0};
 } // namespace
 
 static_assert(sizeof(dto_async_op) <= 192,
