@@ -4939,7 +4939,13 @@ bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
     return false;
   }
 
-  util::LatencyTracker tracker{stats_.moveRegularLatency_};
+  // With skipCopy the copy happened elsewhere (a batch), so what is left
+  // here is the publish of one item: not worth a clock read and a digest
+  // update per item on the batch movers' path.
+  util::LatencyTracker tracker = skipCopy
+                                     ? util::LatencyTracker{}
+                                     : util::LatencyTracker{
+                                           stats_.moveRegularLatency_};
 
   XDCHECK_EQ(newItemHdl->getSize(), oldItem.getSize());
 
@@ -4968,13 +4974,13 @@ bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
     std::memmove(newItemHdl->getMemory(), oldItem.getMemory(), oldItem.getSize());
   }
 
-  // Adding the item to mmContainer has to succeed since no one can remove the
-  // item
-  auto& newContainer = getMMContainer(*newItemHdl);
+  // The container of the new item is looked up (an allocator lookup by
+  // address) only where it is used: batch movers have already added the
+  // item, and need it again only if the publish below fails.
   if (!skipAddInMMContainer) {
     // Adding the item to mmContainer has to succeed since no one can remove the
     // item
-    auto mmContainerAdded = newContainer.add(*newItemHdl);
+    auto mmContainerAdded = getMMContainer(*newItemHdl).add(*newItemHdl);
     XDCHECK(mmContainerAdded);
   }
 
@@ -4994,7 +5000,7 @@ bool CacheAllocator<CacheTrait>::moveRegularItem(Item& oldItem,
   }
 
   if (!accessContainer_->replaceIfAccessible(oldItem, *newItemHdl)) {
-    newContainer.remove(*newItemHdl);
+    getMMContainer(*newItemHdl).remove(*newItemHdl);
     return false;
   }
 
