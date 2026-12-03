@@ -37,9 +37,9 @@ std::vector<uint8_t> randomBytes(size_t size, uint32_t seed) {
 }
 } // namespace
 
-// Sizes spanning below and above typical offload gates (DTO_MIN_BYTES and
-// navy-level thresholds), so both the DSA path and internal CPU fallbacks
-// are exercised when built with DTO support.
+// Sizes from a few bytes to 1 MiB, so both the DSA path and the internal CPU
+// fallbacks (sizes a work queue refuses, device failures) are exercised when
+// built with DTO support.
 const size_t kSizes[] = {1, 13, 175, 4096, 16 * 1024, 64 * 1024, 1024 * 1024};
 
 TEST(ChecksumOffload, CopyAndChecksumMatchesSoftware) {
@@ -164,13 +164,156 @@ TEST(ChecksumOffload, AsyncOpDrainOnDestroy) {
 }
 
 TEST(ChecksumOffload, SelfCheck) {
-  if (checksumOffloadSupported()) {
-    // Built with DTO: DSA (or DTO's internal CPU fallback) must agree with
-    // navy::checksum. A failure here means offloaded checksums would not
-    // verify against CPU-computed ones on this machine.
-    EXPECT_TRUE(checksumOffloadSelfCheck());
-  } else {
+  if (!checksumOffloadSupported()) {
     EXPECT_FALSE(checksumOffloadSelfCheck());
+    return;
+  }
+  // Built with DTO. The self-check now requires the accelerator to actually
+  // execute the descriptors (a CPU fallback returns the right checksum and
+  // used to pass it). Probe first so a host with no usable work queue skips
+  // rather than fails; a host where the device runs must agree with
+  // navy::checksum, or offloaded checksums would not verify against CPU ones.
+  const auto src = randomBytes(1024 * 1024, 12345);
+  AsyncChecksumOp probe;
+  probe.submitChecksum(BufferView{src.size(), src.data()});
+  probe.wait();
+  if (!probe.completedOnDevice()) {
+    GTEST_SKIP() << "built with DTO but no usable DSA work queue on this host";
+  }
+  EXPECT_TRUE(checksumOffloadSelfCheck());
+}
+
+TEST(ChecksumOffload, CompletedOnDeviceIsTruthful) {
+  // The parity of the result cannot distinguish a working accelerator from a
+  // silently failing one; completedOnDevice() must.
+  const auto src = randomBytes(1024 * 1024, 777);
+  std::vector<uint8_t> dst(src.size(), 0);
+  const BufferView view{src.size(), src.data()};
+  AsyncChecksumOp op;
+  op.submitCopyAndChecksum(dst.data(), view, true /* cacheControl */);
+  EXPECT_EQ(checksum(view), op.wait());
+  EXPECT_EQ(0, std::memcmp(dst.data(), src.data(), src.size()));
+  if (!checksumOffloadSupported()) {
+    EXPECT_FALSE(op.completedOnDevice());
+  } else if (checksumOffloadSelfCheck()) {
+    // A passing self-check means 1 MiB descriptors run on the device here.
+    EXPECT_TRUE(op.completedOnDevice());
+  }
+}
+
+TEST(ChecksumOffload, CopyLargeDegradesWithoutBatch) {
+  // parts > 1 needs the DSA Batch opcode, which DSA 1.0 lacks; the copy must
+  // be correct on every path (batch, single-descriptor degrade, memcpy).
+  const auto src = randomBytes(1024 * 1024, 779);
+  for (size_t parts : {size_t{1}, size_t{4}, size_t{64}}) {
+    std::vector<uint8_t> dst(src.size(), 0);
+    copyLargeWithOffload(dst.data(), src.data(), src.size(), parts);
+    EXPECT_EQ(0, std::memcmp(dst.data(), src.data(), src.size()))
+        << "parts=" << parts;
+  }
+  if (checksumOffloadSupported() && copyOffloadSelfCheck()) {
+    // The single-descriptor path the flush uses: reports device completion
+    // and does not touch the device-fallback counter.
+    const auto before = getCopyLargeWaitStats().fallbacks;
+    std::vector<uint8_t> dst(src.size(), 0);
+    EXPECT_TRUE(copyLargeWithOffload(dst.data(), src.data(), src.size(), 1));
+    EXPECT_EQ(0, std::memcmp(dst.data(), src.data(), src.size()));
+    EXPECT_EQ(before, getCopyLargeWaitStats().fallbacks);
+  }
+}
+
+TEST(ChecksumOffload, WaitStatsExposeFallbacks) {
+  // Device failures redone on the CPU are counted, and never exceed the
+  // number of operations that reached the device path.
+  const auto csum = getChecksumWaitStats();
+  const auto copyOut = getCopyOutWaitStats();
+  const auto large = getCopyLargeWaitStats();
+  EXPECT_LE(csum.fallbacks, csum.calls);
+  EXPECT_LE(copyOut.fallbacks, copyOut.calls);
+  EXPECT_LE(large.fallbacks, large.calls);
+}
+
+// BatchChecksumOp: every member's crc(i) equals navy::checksum() of its
+// source, copy members land faithfully, failed/absent device members are
+// repaired on the CPU - with or without a work queue.
+TEST(ChecksumOffload, BatchChecksumOpParity) {
+  std::mt19937 gen{777};
+  std::vector<std::vector<uint8_t>> srcs;
+  std::vector<std::vector<uint8_t>> dsts;
+  const size_t sizes[] = {13, 4096, 16 * 1024, 65 * 1024, 300 * 1024};
+  for (size_t s : sizes) {
+    srcs.emplace_back(s);
+    for (auto& b : srcs.back()) {
+      b = static_cast<uint8_t>(gen());
+    }
+    dsts.emplace_back(s, 0);
+  }
+  BatchChecksumOp op;
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    BufferView v{srcs[i].size(), srcs[i].data()};
+    if (i % 2 == 0) {
+      op.addChecksum(v);
+    } else {
+      op.addCopyAndChecksum(dsts[i].data(), v, true);
+    }
+  }
+  EXPECT_EQ(srcs.size(), op.size());
+  op.submit();
+  op.wait();
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    BufferView v{srcs[i].size(), srcs[i].data()};
+    EXPECT_EQ(checksum(v), op.crc(i)) << "member " << i;
+    if (i % 2 == 1) {
+      EXPECT_EQ(0, std::memcmp(dsts[i].data(), srcs[i].data(), srcs[i].size()))
+          << "copy member " << i;
+    }
+  }
+  // reset + reuse up to kMax members
+  op.reset();
+  std::vector<uint8_t> big(64 * 1024);
+  for (auto& b : big) {
+    b = static_cast<uint8_t>(gen());
+  }
+  for (size_t i = 0; i < BatchChecksumOp::kMax; ++i) {
+    op.addChecksum(BufferView{big.size(), big.data()});
+  }
+  EXPECT_TRUE(op.full());
+  op.submit();
+  op.wait();
+  const uint32_t expected = checksum(BufferView{big.size(), big.data()});
+  for (size_t i = 0; i < BatchChecksumOp::kMax; ++i) {
+    EXPECT_EQ(expected, op.crc(i)) << "member " << i;
+  }
+}
+
+// checksumBatched / copyAndChecksumBatched return navy::checksum() both off a
+// fiber (plain path) and on fibers sharing a thread (coalesced path).
+TEST(ChecksumOffload, BatchedCallsMatchSoftware) {
+  std::mt19937 gen{4242};
+  std::vector<uint8_t> src(96 * 1024);
+  for (auto& b : src) {
+    b = static_cast<uint8_t>(gen());
+  }
+  BufferView v{src.size(), src.data()};
+  const uint32_t expected = checksum(v);
+  EXPECT_EQ(expected, checksumBatched(v, [] {}));
+  std::vector<uint8_t> dst(src.size(), 0);
+  EXPECT_EQ(expected, copyAndChecksumBatched(dst.data(), v, [] {}, true));
+  EXPECT_EQ(0, std::memcmp(dst.data(), src.data(), src.size()));
+
+  folly::EventBase evb;
+  auto& fm = folly::fibers::getFiberManager(evb);
+  std::vector<uint32_t> got(8, 0);
+  std::vector<std::vector<uint8_t>> dsts(8, std::vector<uint8_t>(src.size()));
+  for (size_t i = 0; i < 8; ++i) {
+    fm.addTask([&, i] {
+      got[i] = copyAndChecksumBatched(dsts[i].data(), v, [] {}, true);
+    });
+  }
+  evb.loop();
+  for (size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(expected, got[i]) << "fiber " << i;
+    EXPECT_EQ(0, std::memcmp(dsts[i].data(), src.data(), src.size()));
   }
 }
 } // namespace facebook::cachelib::navy::tests

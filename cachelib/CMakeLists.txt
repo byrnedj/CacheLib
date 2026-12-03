@@ -17,7 +17,7 @@
 # refer to the root source directory of the project as ${HELLO_SOURCE_DIR} and
 # to the root binary directory of the project as ${HELLO_BINARY_DIR}.
 
-cmake_minimum_required (VERSION 3.12)
+cmake_minimum_required (VERSION 3.14)
 
 ## TODO: get version from variable
 project (CacheLib VERSION 0.1)
@@ -316,26 +316,28 @@ add_thrift_file(OBJECT_CACHE_PERSISTENCE
                 object_cache/persistence/persistent_data.thrift json)
 
 if (BUILD_WITH_DTO)
-  # DSA offload runtime (DTO). Resolved here so every cachelib library can
-  # use it: DTO::dto is linked PUBLIC into cachelib_common (see
-  # common/CMakeLists.txt), the base library of every other cachelib target,
-  # which propagates the headers, the link dependency, and the
-  # CACHELIB_BUILD_WITH_DTO compile definition to the whole tree and to
-  # consumers of the installed package.
+  # DSA offload runtime (DTO, https://github.com/intel/DTO). Resolved here so
+  # every cachelib library can use it: DTO::dto_explicit is linked PUBLIC into
+  # cachelib_common (see common/CMakeLists.txt), the base library of every
+  # other cachelib target, which propagates the headers, the link dependency,
+  # and the CACHELIB_BUILD_WITH_DTO compile definition to the whole tree and
+  # to consumers of the installed package.
   #
-  # The DSA checksum offload code requires a DTO with the caller-allocated
-  # async submit/poll API and the raw-CRC32C convention, which upstream
-  # intel/DTO does not have — so when no installed DTO cmake package is
-  # found, fetch and build the pinned revision in-tree rather than linking
-  # whatever libdto happens to be on the system.
-  set(CACHELIB_DTO_GIT_REPOSITORY "https://github.com/byrnedj/DTO.git"
+  # The DSA checksum offload code uses DTO's explicit asynchronous API
+  # (caller-allocated submit/poll operations, batches, raw CRC32C), which
+  # exists from DTO 1.2 on. An installed DTO package of at least that version
+  # is used when present; otherwise the pinned release is fetched and built
+  # in-tree rather than linking whatever libdto happens to be on the system.
+  set(CACHELIB_DTO_GIT_REPOSITORY "https://github.com/intel/DTO.git"
       CACHE STRING "Git repository for DTO when no installed copy is found")
-  set(CACHELIB_DTO_GIT_TAG "64b01f8d06c939d8a70066e0b643cb97ffced060"
+  # Tag v1.2.
+  set(CACHELIB_DTO_GIT_TAG "6ef831d9204f9156b1e816c7b603e7f0718193ce"
       CACHE STRING "DTO revision to fetch when no installed copy is found")
 
-  find_package(DTO CONFIG QUIET)
+  find_package(DTO 1.2 CONFIG QUIET)
   if (DTO_FOUND)
-    message(STATUS "Using installed DTO package: ${DTO_DIR}")
+    message(STATUS "Using installed DTO package: ${DTO_DIR} "
+      "(version ${DTO_VERSION})")
   else()
     if (CMAKE_VERSION VERSION_LESS 3.14)
       message(FATAL_ERROR

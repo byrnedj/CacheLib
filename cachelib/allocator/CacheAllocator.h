@@ -51,6 +51,7 @@
 #include "cachelib/allocator/BackgroundMover.h"
 #include "cachelib/allocator/CCacheManager.h"
 #include "cachelib/allocator/Cache.h"
+#include "cachelib/allocator/DsaMoveStats.h"
 #include "cachelib/allocator/CacheAllocatorConfig.h"
 #include "cachelib/allocator/CacheChainedItemIterator.h"
 #include "cachelib/allocator/CacheItem.h"
@@ -236,18 +237,48 @@ FOLLY_ALWAYS_INLINE void copyNonTemporalImpl(char* d, const char* s,
 inline void nonTemporalFence() { _mm_sfence(); }
 
 // Collects payload copies of a batch move and hands them to the DSA as
-// batch descriptors (through DTO); metadata work proceeds while the copies
-// are in flight and wait() is called right before the items are published.
-// Copies the accelerator does not take (no DTO build, no work queues, batch
-// of one) run on the CPU at submit().
+// batch descriptors (through DTO's explicit batch API, intel/DTO >= 1.2);
+// metadata work proceeds while the copies are in flight and wait() is called
+// right before the items are published. Copies the accelerator does not take
+// (no DTO build, no work queues, a batch of one, a batch larger than the
+// work queue's max_batch_size) run on the CPU at submit(). A batch the
+// device accepted is complete when DTO reports it done: DTO finishes on the
+// CPU whatever the device did not (a page fault without block-on-fault, for
+// instance), so there is no caller-side redo for failed members.
 class BatchPayloadCopier {
  public:
+  // @param cacheControl  the device writes the destinations through the CPU
+  //                      cache (DTO_SUBMIT_CC) instead of around it
+  // @param blockOnFault  the device waits for page faults to be resolved
+  //                      (DTO_SUBMIT_BOF; only applies on a work queue
+  //                      configured with block_on_fault=1)
+  // @param promotion     accounting only
+  explicit BatchPayloadCopier(bool cacheControl = false,
+                              bool blockOnFault = false,
+                              bool promotion = false)
+      : promotion_(promotion) {
+#ifdef CACHELIB_BUILD_WITH_DTO
+    flags_ = (cacheControl ? DTO_SUBMIT_CC : 0u) |
+             (blockOnFault ? DTO_SUBMIT_BOF : 0u);
+#else
+    (void)cacheControl;
+    (void)blockOnFault;
+#endif
+  }
+
   void add(void* dst, const void* src, size_t n) {
+    if (n == 0) {
+      return; // nothing to copy; an empty member would refuse the batch
+    }
     dst_.push_back(dst);
     src_.push_back(const_cast<void*>(src));
     sizes_.push_back(n);
   }
   void submit() {
+    auto& stats = dsaMoveStats();
+    DsaMoveStats::add(promotion_ ? stats.promoteBatches : stats.demoteBatches,
+                      1);
+    uint64_t cpuCopies = 0, cpuBytes = 0;
 #ifdef CACHELIB_BUILD_WITH_DTO
     // CACHELIB_DSA_SINGLE_OPS=1 submits each copy as its own COPY_CRC
     // descriptor (dto_submit_memcpy_crc) instead of one BATCH descriptor:
@@ -263,50 +294,70 @@ class BatchPayloadCopier {
           dto_async_op* op = sops[singleInFlight_.size()];
           if (op != nullptr &&
               (useMemmoveOp()
-                   ? dto_submit_memcpy(op, dst_[i], src_[i], sizes_[i], 0)
+                   ? dto_submit_memcpy(op, dst_[i], src_[i], sizes_[i], flags_)
                    : dto_submit_memcpy_crc(op, dst_[i], src_[i], sizes_[i],
-                                           0)) == DTO_ASYNC_SUBMITTED) {
+                                           flags_)) == DTO_ASYNC_SUBMITTED) {
             singleInFlight_.push_back(SingleInFlight{op, i});
             continue;
           }
         }
         std::memcpy(dst_[i], src_[i], sizes_[i]);
+        cpuCopies++;
+        cpuBytes += sizes_[i];
       }
+      DsaMoveStats::add(stats.batchSubmits, singleInFlight_.size());
+      DsaMoveStats::add(stats.copiesCpu, cpuCopies);
+      DsaMoveStats::add(stats.bytesCpu, cpuBytes);
       return;
     }
     size_t i = 0;
     size_t opIdx = 0;
+    uint64_t submits = 0, fallbacks = 0;
     auto& ops = tlOps();
+    const size_t maxOps = maxBatchOps();
     while (i < dst_.size()) {
-      const int n = static_cast<int>(
-          std::min<size_t>(DTO_BATCH_MAX, dst_.size() - i));
+      const int n = static_cast<int>(std::min<size_t>(maxOps, dst_.size() - i));
       if (n >= 2 && !tlDsaDisabled()) {
         if (opIdx == ops.size()) {
-          ops.push_back(dto_batch_op_new()); // movers live forever
+          // movers live forever: the batches are reused, never freed
+          ops.push_back(dto_batch_create(static_cast<int>(maxOps)));
         }
         if (ops[opIdx] != nullptr &&
             dto_submit_batch_copy(ops[opIdx], &dst_[i], &src_[i], &sizes_[i],
-                                  n) == DTO_ASYNC_SUBMITTED) {
+                                  n, flags_) == DTO_ASYNC_SUBMITTED) {
           inFlight_.push_back(
               InFlight{ops[opIdx], opIdx, i, static_cast<size_t>(n)});
           opIdx++;
+          submits++;
           i += n;
           continue;
         }
+        fallbacks++;
       }
       for (int j = 0; j < n; j++) {
         std::memcpy(dst_[i + j], src_[i + j], sizes_[i + j]);
+        cpuBytes += sizes_[i + j];
       }
+      cpuCopies += n;
       i += n;
     }
+    DsaMoveStats::add(stats.batchSubmits, submits);
+    DsaMoveStats::add(stats.batchFallbacks, fallbacks);
 #else
     for (size_t i = 0; i < dst_.size(); i++) {
       std::memcpy(dst_[i], src_[i], sizes_[i]);
+      cpuBytes += sizes_[i];
     }
+    cpuCopies = dst_.size();
 #endif
+    DsaMoveStats::add(stats.copiesCpu, cpuCopies);
+    DsaMoveStats::add(stats.bytesCpu, cpuBytes);
   }
   void wait() {
 #ifdef CACHELIB_BUILD_WITH_DTO
+    auto& stats = dsaMoveStats();
+    uint64_t devCopies = 0, devBytes = 0, redone = 0, cpuCopies = 0,
+             cpuBytes = 0, timeouts = 0;
     for (auto& s : singleInFlight_) {
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -315,11 +366,17 @@ class BatchPayloadCopier {
              std::chrono::steady_clock::now() < deadline) {
         folly::asm_volatile_pause();
       }
-      if (st != DTO_ASYNC_DONE) {
+      if (st == DTO_ASYNC_DONE) {
+        devCopies++;
+        devBytes += sizes_[s.idx];
+      } else {
         // failed or timed out: redo on the CPU. A timed-out op is poisoned
         // (late completion-record write would alias its next use).
         std::memcpy(dst_[s.idx], src_[s.idx], sizes_[s.idx]);
+        cpuCopies++;
+        cpuBytes += sizes_[s.idx];
         if (st == DTO_ASYNC_PENDING) {
+          timeouts++;
           auto& sops = tlSingleOps();
           for (auto& p : sops) {
             if (p == s.op) {
@@ -348,24 +405,37 @@ class BatchPayloadCopier {
       // before the completion record, so a redo is idempotent.
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(2);
-      bool done = false;
-      while (dto_batch_poll(f.op) != DTO_ASYNC_PENDING
-                 ? (done = true)
-                 : std::chrono::steady_clock::now() < deadline) {
-        if (done) {
-          break;
-        }
+      int st = DTO_ASYNC_PENDING;
+      while ((st = dto_batch_poll(f.op)) == DTO_ASYNC_PENDING &&
+             std::chrono::steady_clock::now() < deadline) {
         folly::asm_volatile_pause();
       }
-      if (!done) {
+      if (st == DTO_ASYNC_DONE) {
+        // every member is complete: status 1 marks the ones the device did,
+        // the others were finished on the CPU inside DTO
         for (size_t j = 0; j < f.count; j++) {
-          std::memcpy(dst_[f.start + j], src_[f.start + j],
-                      sizes_[f.start + j]);
+          if (dto_batch_status(f.op, static_cast<int>(j)) == 1) {
+            devCopies++;
+            devBytes += sizes_[f.start + j];
+          } else {
+            redone++;
+          }
         }
-        // never reuse a timed-out op: a late completion-record write would
-        // alias with the next batch submitted through it. Leak it and, after
-        // a few strikes, stop offering batches to the device at all.
-        tlOps()[f.opsIdx] = dto_batch_op_new();
+        continue;
+      }
+      // timed out (or a submitted batch DTO no longer knows): copy here
+      for (size_t j = 0; j < f.count; j++) {
+        std::memcpy(dst_[f.start + j], src_[f.start + j], sizes_[f.start + j]);
+        cpuBytes += sizes_[f.start + j];
+      }
+      cpuCopies += f.count;
+      if (st == DTO_ASYNC_PENDING) {
+        // never reuse a timed-out batch: a late completion-record write
+        // would alias with the next batch submitted through it, and
+        // dto_batch_reset/destroy would wait for it. Leak it and, after a
+        // few strikes, stop offering batches to the device at all.
+        timeouts++;
+        tlOps()[f.opsIdx] = dto_batch_create(static_cast<int>(maxBatchOps()));
         const int strikes = ++tlTimeouts();
         if (strikes <= 3 || strikes % 100 == 0) {
           XLOGF(ERR,
@@ -380,18 +450,45 @@ class BatchPayloadCopier {
       }
     }
     inFlight_.clear();
+    DsaMoveStats::add(stats.copiesDevice, devCopies);
+    DsaMoveStats::add(stats.bytesDevice, devBytes);
+    DsaMoveStats::add(stats.copiesRedone, redone);
+    DsaMoveStats::add(stats.copiesCpu, cpuCopies);
+    DsaMoveStats::add(stats.bytesCpu, cpuBytes);
+    DsaMoveStats::add(stats.timeouts, timeouts);
 #endif
     dst_.clear();
     src_.clear();
     sizes_.clear();
   }
 
+  // Operations per DSA batch descriptor. A batch larger than the work
+  // queue's max_batch_size is refused by DTO and copied on the CPU, so this
+  // must not exceed it: CACHELIB_DSA_MAX_BATCH (default 64, the limit of
+  // older DTO releases; at most DTO_BATCH_MAX).
+  static size_t maxBatchOps() {
+#ifdef CACHELIB_BUILD_WITH_DTO
+    static const size_t v = [] {
+      size_t n = 64;
+      if (const char* e = std::getenv("CACHELIB_DSA_MAX_BATCH")) {
+        n = std::strtoul(e, nullptr, 10);
+      }
+      return std::min<size_t>(std::max<size_t>(n, 2), DTO_BATCH_MAX);
+    }();
+    return v;
+#else
+    return 64;
+#endif
+  }
+
  private:
   std::vector<void*> dst_, src_;
   std::vector<size_t> sizes_;
+  const bool promotion_;
 #ifdef CACHELIB_BUILD_WITH_DTO
+  unsigned int flags_{0};
   struct InFlight {
-    dto_batch_op* op;
+    dto_batch* op;
     size_t opsIdx;
     size_t start;
     size_t count;
@@ -419,8 +516,8 @@ class BatchPayloadCopier {
     static thread_local std::vector<dto_async_op*> ops;
     return ops;
   }
-  static std::vector<dto_batch_op*>& tlOps() {
-    static thread_local std::vector<dto_batch_op*> ops;
+  static std::vector<dto_batch*>& tlOps() {
+    static thread_local std::vector<dto_batch*> ops;
     return ops;
   }
   static int& tlTimeouts() {
@@ -5020,7 +5117,9 @@ size_t CacheAllocator<CacheTrait>::getNextCandidatesPromotion(TierId tid,
   // as in getNextCandidates: submit the payload copies into the freed
   // slots first, do the metadata while the DSA works, publish after wait()
   const bool dsaBatch = config_.backgroundDsaBatchMove;
-  detail::BatchPayloadCopier copier;
+  detail::BatchPayloadCopier copier(config_.backgroundDsaCacheControlPromote,
+                                    config_.backgroundDsaBlockOnFault,
+                                    true /* promotion */);
   if (dsaBatch) {
     for (size_t i = 0; i < candidates.size(); i++) {
       Item* candidate = candidates[i];
@@ -5495,7 +5594,9 @@ CacheAllocator<CacheTrait>::getNextCandidates(TierId tid,
   // bytes of the same allocations), links the new items into the next
   // tier's MM container, and only the publish below waits for the data.
   const bool dsaBatch = config_.backgroundDsaBatchMove;
-  detail::BatchPayloadCopier copier;
+  detail::BatchPayloadCopier copier(config_.backgroundDsaCacheControlDemote,
+                                    config_.backgroundDsaBlockOnFault,
+                                    false /* promotion */);
   if (dsaBatch) {
     for (size_t i = 0; i < evictionData.size(); i++) {
       Item* candidate = evictionData[i].candidate;
@@ -8510,17 +8611,20 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
 #else
     const bool dsa = false;
 #endif
-    // with the DSA the copies of a batch go out as one batch descriptor (64
-    // is DTO's limit); up to kDsaInFlight batches are in flight per thread
-    // and completed ones are relinked while later ones copy
-    const size_t kBatch = dsa ? 64 : 32;
+    // with the DSA the copies of a batch go out as one batch descriptor (the
+    // work queue's max_batch_size must be at least kBatch or DTO refuses the
+    // batch and it is copied here); up to kDsaInFlight batches are in flight
+    // per thread and completed ones are relinked while later ones copy
+    const size_t kBatch =
+        dsa ? std::min<size_t>(64, detail::BatchPayloadCopier::maxBatchOps())
+            : 32;
     std::vector<void*> stragglers;
     std::vector<std::pair<Item*, Item*>> batch; // (old, copy), CPU path
     batch.reserve(kBatch);
 #ifdef CACHELIB_BUILD_WITH_DTO
     constexpr size_t kDsaInFlight = 8;
     struct DsaBatch {
-      dto_batch_op* op{nullptr};
+      dto_batch* op{nullptr};
       std::vector<std::pair<Item*, Item*>> items;
       std::vector<void*> dst, src;
       std::vector<size_t> sizes;
@@ -8532,7 +8636,7 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
     if (dsa && dsaRing.empty()) {
       dsaRing.resize(kDsaInFlight + 1);
       for (auto& b : dsaRing) {
-        b.op = dto_batch_op_new();
+        b.op = dto_batch_create(static_cast<int>(kBatch));
         b.items.reserve(kBatch);
         b.dst.reserve(kBatch);
         b.src.reserve(kBatch);
@@ -8578,11 +8682,29 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
       relinkAll(batch);
     };
 #ifdef CACHELIB_BUILD_WITH_DTO
+    // demotions: cold data, so by default the device writes around the CPU
+    // cache
+    const unsigned int dsaFlags =
+        (config_.backgroundDsaCacheControlDemote ? DTO_SUBMIT_CC : 0u) |
+        (config_.backgroundDsaBlockOnFault ? DTO_SUBMIT_BOF : 0u);
+    auto& dsaStats = detail::dsaMoveStats();
     auto dsaComplete = [&](DsaBatch& b) {
       if (b.submitted) {
+        // DONE means every copy is complete: DTO finishes on the CPU what
+        // the device did not
         while (dto_batch_poll(b.op) == DTO_ASYNC_PENDING) {
           folly::asm_volatile_pause();
         }
+        uint64_t dev = 0, devBytes = 0;
+        for (size_t i = 0; i < b.items.size(); i++) {
+          if (dto_batch_status(b.op, static_cast<int>(i)) == 1) {
+            dev++;
+            devBytes += b.sizes[i];
+          }
+        }
+        detail::DsaMoveStats::add(dsaStats.copiesDevice, dev);
+        detail::DsaMoveStats::add(dsaStats.bytesDevice, devBytes);
+        detail::DsaMoveStats::add(dsaStats.copiesRedone, b.items.size() - dev);
         b.submitted = false;
       }
       relinkAll(b.items);
@@ -8595,17 +8717,26 @@ bool CacheAllocator<CacheTrait>::moveSlabToNextTier(
       if (b.items.empty()) {
         return;
       }
-      const int rc = dto_submit_batch_copy(b.op, b.dst.data(), b.src.data(),
-                                           b.sizes.data(),
-                                           static_cast<int>(b.items.size()));
+      detail::DsaMoveStats::add(dsaStats.slabBatches, 1);
+      const int rc = b.op == nullptr
+                         ? DTO_ASYNC_FALLBACK
+                         : dto_submit_batch_copy(
+                               b.op, b.dst.data(), b.src.data(), b.sizes.data(),
+                               static_cast<int>(b.items.size()), dsaFlags);
       if (rc != DTO_ASYNC_SUBMITTED) {
         // nothing was copied: do it here and relink right away
+        uint64_t bytes = 0;
         for (size_t i = 0; i < b.items.size(); i++) {
           std::memcpy(b.dst[i], b.src[i], b.sizes[i]);
+          bytes += b.sizes[i];
         }
+        detail::DsaMoveStats::add(dsaStats.batchFallbacks, 1);
+        detail::DsaMoveStats::add(dsaStats.copiesCpu, b.items.size());
+        detail::DsaMoveStats::add(dsaStats.bytesCpu, bytes);
         dsaComplete(b);
         return;
       }
+      detail::DsaMoveStats::add(dsaStats.batchSubmits, 1);
       b.submitted = true;
       dsaTail = (dsaTail + 1) % dsaRing.size();
       if (++dsaInFlight == kDsaInFlight) {

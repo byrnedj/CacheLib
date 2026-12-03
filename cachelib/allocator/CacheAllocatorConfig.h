@@ -399,6 +399,27 @@ class CacheAllocatorConfig {
     return *this;
   }
 
+  // DSA cache control for the mover copies (batch movers and slab movers):
+  // when set, the device writes the destination through the CPU cache
+  // (DTO_SUBMIT_CC) instead of around it. Demotions move cold data to the
+  // next tier, promotions bring data the application is reading back; both
+  // are off by default.
+  CacheAllocatorConfig& setBackgroundDsaCacheControl(bool demote,
+                                                     bool promote) {
+    backgroundDsaCacheControlDemote = demote;
+    backgroundDsaCacheControlPromote = promote;
+    return *this;
+  }
+
+  // The device blocks on a page fault until the kernel has resolved it
+  // (DTO_SUBMIT_BOF) instead of stopping the copy, which DTO then finishes
+  // on the CPU. Only applies on work queues configured with
+  // block_on_fault=1. Off by default.
+  CacheAllocatorConfig& setBackgroundDsaBlockOnFault(bool enable) {
+    backgroundDsaBlockOnFault = enable;
+    return *this;
+  }
+
   CacheAllocatorConfig& setBackgroundEvictionOnly(
       bool enable,
       std::chrono::milliseconds timeout = std::chrono::milliseconds{1000}) {
@@ -730,6 +751,11 @@ class CacheAllocatorConfig {
   // BUILD_WITH_DTO build and DSA work queues; otherwise the copies run on
   // the CPU at the same point. Off by default.
   bool backgroundDsaBatchMove{false};
+  // see setBackgroundDsaCacheControl
+  bool backgroundDsaCacheControlDemote{false};
+  bool backgroundDsaCacheControlPromote{false};
+  // see setBackgroundDsaBlockOnFault
+  bool backgroundDsaBlockOnFault{false};
   // Inclusive second tier: an insert also places a shadow copy of the item
   // in the second tier (not hash-accessible, aging in the second tier's MM
   // container). A clean item is then demoted by publishing its shadow: no

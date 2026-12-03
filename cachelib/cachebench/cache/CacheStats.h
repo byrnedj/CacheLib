@@ -27,6 +27,7 @@
 
 #include "cachelib/allocator/Cache.h"
 #include "cachelib/allocator/CacheStats.h"
+#include "cachelib/allocator/DsaMoveStats.h"
 #include "cachelib/allocator/memory/MemoryAllocatorStats.h"
 #include "cachelib/allocator/memory/Slab.h"
 #include "cachelib/cachebench/cache/StatsBase.h"
@@ -420,6 +421,29 @@ class Stats : public StatsBase {
                    tid, tierNumEvictions[tid], tierNumWritebacks[tid],
                    invertPctFn(tierNumEvictions[tid] - tierNumWritebacks[tid],
                                tierNumEvictions[tid]))
+            << std::endl;
+      }
+    }
+
+    {
+      // payload copies of the background movers (DSA batch movers and slab
+      // movers): what the device did and what ran on the CPU
+      const auto& d = facebook::cachelib::detail::dsaMoveStats();
+      const auto ld = [](const std::atomic<uint64_t>& c) {
+        return c.load(std::memory_order_relaxed);
+      };
+      const uint64_t batches =
+          ld(d.demoteBatches) + ld(d.promoteBatches) + ld(d.slabBatches);
+      if (batches > 0) {
+        out << fmt::format(
+                   "Mover copy batches: demote {} promote {} slab {} | DSA: "
+                   "batch submits {} fallbacks {} copies {} ({:.2f} GB) "
+                   "finished on CPU {} timeouts {} | CPU: copies {} "
+                   "({:.2f} GB)",
+                   ld(d.demoteBatches), ld(d.promoteBatches), ld(d.slabBatches),
+                   ld(d.batchSubmits), ld(d.batchFallbacks), ld(d.copiesDevice),
+                   ld(d.bytesDevice) / 1e9, ld(d.copiesRedone), ld(d.timeouts),
+                   ld(d.copiesCpu), ld(d.bytesCpu) / 1e9)
             << std::endl;
       }
     }

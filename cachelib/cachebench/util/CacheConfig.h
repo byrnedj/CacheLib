@@ -392,6 +392,11 @@ struct CacheConfig : public JSONConfig {
   // evicting themselves; 0 = evict right away
   size_t backgroundEvictionWaitUs{0};
   bool backgroundDsaBatchMove{false};
+  // DSA cache control (destination written through the CPU cache) for the
+  // mover copies of demotions and of promotions, and block-on-fault
+  bool backgroundDsaCacheControlDemote{false};
+  bool backgroundDsaCacheControlPromote{false};
+  bool backgroundDsaBlockOnFault{false};
   bool inclusiveSecondTier{false};
   bool backgroundEvictionOnly{false};
   size_t backgroundEvictionOnlyTimeoutMs{1000};

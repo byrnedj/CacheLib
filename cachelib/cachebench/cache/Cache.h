@@ -736,6 +736,11 @@ Cache<Allocator>::Cache(const CacheConfig& config,
       config_.backgroundSlabMoveNonTemporal);
   allocatorConfig_.setBackgroundSlabMoveDsa(config_.backgroundSlabMoveDsa);
   allocatorConfig_.setBackgroundDsaBatchMove(config_.backgroundDsaBatchMove);
+  allocatorConfig_.setBackgroundDsaCacheControl(
+      config_.backgroundDsaCacheControlDemote,
+      config_.backgroundDsaCacheControlPromote);
+  allocatorConfig_.setBackgroundDsaBlockOnFault(
+      config_.backgroundDsaBlockOnFault);
   allocatorConfig_.enableInclusiveSecondTier(config_.inclusiveSecondTier);
   allocatorConfig_.setBackgroundEvictionOnly(
       config_.backgroundEvictionOnly,
