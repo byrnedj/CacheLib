@@ -48,6 +48,14 @@ install(TARGETS cachelib_interface
         EXPORT cachelib-exports
         DESTINATION ${LIB_INSTALL_DIR})
 
+# Moves items between two RAM components through the transfer pieces and
+# reports where the time per item goes. See benchmarks/TransferBench.cpp.
+add_executable (interface-transfer-bench benchmarks/TransferBench.cpp)
+target_link_libraries (interface-transfer-bench PUBLIC
+  cachelib_interface
+  gflags
+)
+
 if (BUILD_TESTS)
   add_library (interface_test_support STATIC
     components/tests/CacheComponentFactory.cpp
