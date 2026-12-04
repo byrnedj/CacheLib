@@ -13,7 +13,9 @@
 # limitations under the License.
 
 add_library (cachelib_interface
+  BackgroundTransferWorker.cpp
   Cache.cpp
+  CacheComponent.cpp
   CacheItem.cpp
   Connector.cpp
   DsaConnector.cpp
@@ -77,7 +79,8 @@ if (BUILD_TESTS)
     add_source_test (components/tests/CacheComponentTest.cpp)
     add_source_test (components/tests/FlashCacheComponentTest.cpp)
   endif()
-  # Written without the coroutine test macros, so GCC builds it too.
+  # Written without the coroutine test macros, so GCC builds them too.
+  add_source_test (tests/BackgroundTransferWorkerTest.cpp)
   add_source_test (tests/DsaConnectorTest.cpp)
   add_source_test (tests/ResultTest.cpp)
   add_source_test (tests/InFlightLookupsTest.cpp)

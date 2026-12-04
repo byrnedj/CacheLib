@@ -18,6 +18,9 @@
 
 #include <folly/logging/xlog.h>
 
+#include <algorithm>
+#include <cmath>
+
 #include "cachelib/allocator/CacheAllocator.h"
 
 namespace facebook::cachelib::interface {
@@ -301,6 +304,61 @@ folly::coro::Task<Result<AllocatedDescriptor>> RAMCacheComponent::allocate(
   }
 }
 
+folly::coro::Task<std::vector<Result<AllocatedDescriptor>>>
+RAMCacheComponent::allocateBatch(std::vector<AllocateRequest> requests) {
+  std::vector<Result<AllocatedDescriptor>> results;
+  results.reserve(requests.size());
+
+  std::vector<LruAllocator::AllocateBatchEntry> entries;
+  entries.reserve(requests.size());
+  for (const auto& request : requests) {
+    entries.push_back({.key = request.key,
+                       .size = static_cast<uint32_t>(request.size +
+                                                     sizeof(RAMCacheItem)),
+                       .ttlSecs = request.ttlSecs,
+                       .creationTime = request.creationTime});
+  }
+
+  std::vector<LruAllocator::WriteHandle> implHandles;
+  try {
+    implHandles = cache_->allocateBatch(
+        defaultPool_,
+        folly::Range<const LruAllocator::AllocateBatchEntry*>(entries.data(),
+                                                             entries.size()),
+        LruAllocator::BatchOptions{.perLockHold = batchItemsPerLockHold_,
+                                   .prefetch = batchPrefetch_});
+  } catch (const std::exception& e) {
+    // Whatever it had allocated is freed again. Every request goes the
+    // single way, which reports what is wrong with the one that threw.
+    XLOG_EVERY_MS(ERR, 10000) << "allocateBatch failed: " << e.what();
+    implHandles.clear();
+  }
+  implHandles.resize(requests.size());
+
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const auto& request = requests[i];
+    if (!implHandles[i]) {
+      // Not served by the batch: allocate() looks for room once more, or
+      // says why there is none.
+      results.push_back(co_await allocate(request.key, request.size,
+                                          request.creationTime,
+                                          request.ttlSecs));
+      continue;
+    }
+    stats_->allocate_.throughput_.calls_.inc();
+    auto handle = tryCreateHandle<AllocatedHandle>(
+        *this, *RAMCacheItem::init(implHandles[i].get()));
+    if (handle.hasError()) {
+      stats_->allocate_.throughput_.errors_.inc();
+      results.push_back(folly::makeUnexpected(std::move(handle).error()));
+      continue;
+    }
+    stats_->allocate_.throughput_.successes_.inc();
+    results.emplace_back(AllocatedDescriptor(std::move(handle).value()));
+  }
+  co_return results;
+}
+
 folly::coro::Task<UnitResult> RAMCacheComponent::insert(
     AllocatedHandle&& handle) {
   stats_->insert_.throughput_.calls_.inc();
@@ -383,6 +441,102 @@ RAMCacheComponent::insertOrReplace(AllocatedHandle&& handle) {
   }
 }
 
+folly::coro::Task<std::vector<Result<std::optional<AllocatedHandle>>>>
+RAMCacheComponent::insertOrReplaceBatch(std::vector<AllocatedHandle>& handles) {
+  // Every result starts as "inserted, nothing replaced".
+  std::vector<Result<std::optional<AllocatedHandle>>> results;
+  results.reserve(handles.size());
+  for (size_t i = 0; i < handles.size(); ++i) {
+    results.emplace_back(std::optional<AllocatedHandle>());
+  }
+
+  // The handles the allocator is asked to insert, and which entry of
+  // `handles` each belongs to.
+  std::vector<LruAllocator::WriteHandle> implHandles;
+  std::vector<size_t> indexes;
+  implHandles.reserve(handles.size());
+  indexes.reserve(handles.size());
+  if (batchPrefetch_) {
+    // The items' headers: whoever filled the items may not have left them in
+    // this CPU's cache (a device that copied the bytes did not).
+    for (const auto& handle : handles) {
+      if (handle) {
+        const auto* item = reinterpret_cast<const char*>(handle.get());
+        __builtin_prefetch(item);
+        __builtin_prefetch(item - 64);
+      }
+    }
+  }
+  for (size_t i = 0; i < handles.size(); ++i) {
+    stats_->insertOrReplace_.throughput_.calls_.inc();
+    auto& handle = handles[i];
+    if (!handle) {
+      stats_->insertOrReplace_.throughput_.errors_.inc();
+      results[i] =
+          makeError(Error::Code::INVALID_ARGUMENTS, "empty AllocatedHandle");
+      continue;
+    }
+    try {
+      auto* implItem = getImplItemFromHandle(handle);
+      auto implHandle = cache_->acquire(implItem);
+      if (!implHandle) {
+        XLOG(DFATAL) << "Evicting item that hasn't been inserted";
+        stats_->insertOrReplace_.throughput_.errors_.inc();
+        results[i] =
+            makeError(Error::Code::INSERT_FAILED, "item is being evicted");
+        continue;
+      }
+      if (implItem->isAccessible()) {
+        XLOG(DFATAL) << "Double-insert from the same allocated handle - did "
+                        "we forget to release the AllocatedHandle after "
+                        "inserting?";
+        stats_->insertOrReplace_.throughput_.errors_.inc();
+        results[i] = makeError(Error::Code::ALREADY_INSERTED,
+                               "Handle is already accessible");
+        continue;
+      }
+      implHandles.push_back(std::move(implHandle));
+      indexes.push_back(i);
+    } catch (const std::exception& e) {
+      stats_->insertOrReplace_.throughput_.errors_.inc();
+      results[i] = makeError(Error::Code::INSERT_FAILED, e.what());
+    }
+  }
+
+  std::vector<LruAllocator::InsertOrReplaceBatchResult> inserted;
+  std::string failure;
+  try {
+    inserted = cache_->insertOrReplaceBatch(
+        folly::Range<const LruAllocator::WriteHandle*>(implHandles.data(),
+                                                       implHandles.size()),
+        LruAllocator::BatchOptions{.perLockHold = batchItemsPerLockHold_,
+                                   .prefetch = batchPrefetch_});
+  } catch (const std::exception& e) {
+    // It checks every handle before it inserts the first: none is in.
+    failure = e.what();
+    inserted.clear();
+  }
+  inserted.resize(implHandles.size());
+
+  for (size_t k = 0; k < implHandles.size(); ++k) {
+    const size_t i = indexes[k];
+    if (!inserted[k].inserted) {
+      stats_->insertOrReplace_.throughput_.errors_.inc();
+      results[i] = makeError(Error::Code::INSERT_FAILED,
+                             failure.empty() ? "insert failed" : failure);
+      continue;
+    }
+    { auto _ = std::move(handles[i]); }
+    stats_->insertOrReplace_.throughput_.successes_.inc();
+    if (inserted[k].replaced) {
+      results[i].emplace(std::in_place,
+                         toGenericHandle<AllocatedHandle>(
+                             *this, std::move(inserted[k].replaced)));
+    }
+  }
+  co_return results;
+}
+
 folly::coro::Task<Result<std::optional<ReadDescriptor>>>
 RAMCacheComponent::find(Key key) {
   stats_->find_.throughput_.calls_.inc();
@@ -433,6 +587,227 @@ folly::coro::AsyncGenerator<ReadDescriptor> RAMCacheComponent::iterator() {
   }
 }
 
+folly::coro::Task<Result<EvictionCandidates>>
+RAMCacheComponent::evictionCandidates(EvictionCandidateRequest request) {
+  EvictionCandidates offered;
+  const auto& pool = cache_->allocator_->getPool(defaultPool_);
+  // While the pool can still hand a slab to a class, an allocation that finds
+  // its class full grows the class instead of evicting.
+  if (request.maxItems == 0 || !(request.freeTarget > 0) ||
+      !pool.allSlabsAllocated()) {
+    co_return offered;
+  }
+  const double target = std::min(request.freeTarget, 1.0);
+
+  // How far each class is below the target, in allocations.
+  struct Need {
+    ClassId cid;
+    uint64_t items;  // short of the target
+    uint64_t wanted; // the target itself
+  };
+  std::vector<Need> needs;
+  uint64_t totalShort = 0;
+  const unsigned int numClasses = pool.getNumClassId();
+  for (unsigned int c = 0; c < numClasses; ++c) {
+    const auto cid = static_cast<ClassId>(c);
+    const auto stats = pool.getAllocationClass(cid).getStats();
+    const uint64_t capacity = stats.totalSlabs() * stats.allocsPerSlab;
+    if (capacity == 0) {
+      continue;
+    }
+    const uint64_t free =
+        capacity - std::min<uint64_t>(capacity, stats.activeAllocs);
+    const auto wanted = static_cast<uint64_t>(
+        std::ceil(target * static_cast<double>(capacity)));
+    if (free < wanted) {
+      needs.push_back({cid, wanted - free, wanted});
+      totalShort += wanted - free;
+    }
+  }
+  if (totalShort == 0) {
+    co_return offered;
+  }
+
+  // What the caller holds from earlier calls is about to be freed. The
+  // request does not say which class each of those is in, so every class's
+  // need shrinks by the same proportion.
+  const uint64_t held = std::min<uint64_t>(request.held, totalShort);
+  uint64_t totalNeeded = 0;
+  uint64_t totalDue = 0;
+  for (auto& need : needs) {
+    if (held != 0) {
+      need.items -= std::min<uint64_t>(
+          need.items,
+          static_cast<uint64_t>(std::ceil(static_cast<double>(held) *
+                                          static_cast<double>(need.items) /
+                                          static_cast<double>(totalShort))));
+    }
+    totalNeeded += need.items;
+    // A class is due once it is minItems short of its target, or as short
+    // as it can get when the whole target is less than that.
+    if (need.items != 0 &&
+        need.items >= std::min<uint64_t>(request.minItems, need.wanted)) {
+      totalDue += need.items;
+    } else {
+      need.items = 0;
+    }
+  }
+  if (totalDue == 0) {
+    offered.backlog = totalNeeded;
+    co_return offered;
+  }
+
+  // When the classes together need more than was asked for, each gets a share
+  // in proportion to its need, so one busy class does not starve the others.
+  std::vector<ReadHandle> handles;
+  handles.reserve(std::min<uint64_t>(request.maxItems, totalDue));
+  for (const auto& need : needs) {
+    if (handles.size() >= request.maxItems) {
+      break;
+    }
+    if (need.items == 0) {
+      continue;
+    }
+    const uint64_t share =
+        totalDue <= request.maxItems
+            ? need.items
+            : std::max<uint64_t>(1, need.items * request.maxItems / totalDue);
+    claimColdest(need.cid,
+                 std::min<uint64_t>(share, request.maxItems - handles.size()),
+                 handles);
+  }
+
+  offered.backlog = totalNeeded - std::min<uint64_t>(totalNeeded,
+                                                     handles.size());
+  offered.items.reserve(handles.size());
+  for (auto& handle : handles) {
+    offered.items.emplace_back(std::move(handle));
+  }
+  co_return offered;
+}
+
+void RAMCacheComponent::claimColdest(ClassId cid,
+                                     size_t count,
+                                     std::vector<ReadHandle>& out) {
+  if (count == 0) {
+    return;
+  }
+  // An insert adds to the head of the LRU under the same lock this walk of
+  // its tail holds, so the walk is cut into holds of a few items each.
+  const size_t perHold = candidatesPerLockHold_ == 0
+                             ? count
+                             : std::min(count, candidatesPerLockHold_);
+  // Items somebody holds stay at the tail and every hold starts there again,
+  // so a hold may look past this many of them before the class is given up
+  // on for now. Close to the allocator's default eviction search limit.
+  constexpr size_t kMaxStepOver = 48;
+  const bool sharded = cache_->isMMContainerSharded();
+  const uint32_t numShards = sharded ? cache_->config_.mmContainerShards : 1;
+  const size_t maxHolds = count / perHold + numShards + 8;
+  // The caller reserved room for the common case; keep the lock free of
+  // allocations in the others too.
+  out.reserve(out.size() + count);
+
+  size_t remaining = count;
+  // Held items the previous hold found in its way: the next one may look
+  // that much further.
+  size_t stepOver = 0;
+  // Shards found to have nothing left to claim.
+  uint64_t exhausted = 0;
+  const uint64_t allShards =
+      numShards >= 64 ? ~uint64_t{0} : (uint64_t{1} << numShards) - 1;
+  for (size_t hold = 0; hold < maxHolds && remaining > 0; ++hold) {
+    uint32_t shard = 0;
+    if (sharded) {
+      // As an eviction does: the older of two shards picked at random.
+      shard = cache_->pickEvictionShard(defaultPool_, cid);
+      while ((exhausted >> shard) & 1) {
+        shard = (shard + 1) & (numShards - 1);
+      }
+    }
+    auto& lru = cache_->getMMContainerShard(defaultPool_, cid, shard);
+    const size_t want = std::min(remaining, perHold);
+    const size_t look = want + stepOver;
+    size_t taken = 0;
+    size_t passed = 0;
+    bool atEnd = false;
+    uint32_t tailTime = 0;
+    lru.withEvictionIterator([this, &lru, &out, &taken, &passed, &atEnd,
+                              &tailTime, want, look](auto&& itr) {
+      while (itr && taken < want && taken + passed < look) {
+        auto* item = itr.get();
+        if (item->isChainedItem() || item->hasChainedItem() ||
+            item->getRefCount() != 0) {
+          ++passed;
+          ++itr;
+          continue;
+        }
+        // Fails if an eviction or a slab release claimed the item first.
+        auto handle =
+            tryCreateHandle<ReadHandle>(*this, getRAMCacheItem(item));
+        if (handle.hasError()) {
+          ++passed;
+          ++itr;
+          continue;
+        }
+        // Moves the iterator on to the next item.
+        lru.remove(itr);
+        out.push_back(std::move(handle).value());
+        ++taken;
+      }
+      atEnd = !itr;
+      tailTime = itr ? itr->getLastAccessTime() : util::getCurrentTimeSec();
+    });
+    if (sharded) {
+      LruAllocator::updateTailTimeHint(
+          (*cache_->mmContainerShards_)[defaultPool_][cid].tailTimes[shard],
+          tailTime);
+    }
+    remaining -= taken;
+    if (taken == want) {
+      stepOver = passed;
+    } else if (atEnd) {
+      exhausted |= uint64_t{1} << shard;
+      if (exhausted == allShards) {
+        break;
+      }
+    } else if (stepOver >= kMaxStepOver) {
+      // The tail is held further than a hold may look.
+      break;
+    } else {
+      stepOver = std::min(passed * 2 + perHold, kMaxStepOver);
+    }
+  }
+}
+
+void RAMCacheComponent::returnEvictionCandidates(
+    std::vector<ReadHandle>&& candidates) noexcept {
+  for (auto& handle : candidates) {
+    if (!handle) {
+      continue;
+    }
+    auto* item = getImplItemFromHandle(handle);
+    // A claimed item is in the hash table and in no LRU. One that a remove
+    // or a replace took out of the hash table since stays out of the LRU:
+    // dropping the handle frees it.
+    if (!item->isAccessible()) {
+      continue;
+    }
+    auto& lru = cache_->getMMContainer(*item);
+    // add() does nothing for an item that is in the LRU already (a handle
+    // that was not a claim). A remove by key clears the accessible flag and
+    // then takes the item out of the LRU if it finds it there; this sets the
+    // LRU flag and then reads the accessible flag. Both flags live in the
+    // item's one atomic word, so whichever of the two goes second sees what
+    // the first did, and the item does not stay in the LRU after it has left
+    // the hash table.
+    if (lru.add(*item) && !item->isAccessible()) {
+      lru.remove(*item);
+    }
+  }
+  candidates.clear();
+}
+
 folly::coro::Task<Result<bool>> RAMCacheComponent::remove(Key key) {
   // calls_, hits_, and misses_ are not tracked here; CacheAllocator already
   // tracks them via stats_.numCacheRemoves and stats_.numCacheRemoveRamHits.
@@ -471,6 +846,74 @@ folly::coro::Task<UnitResult> RAMCacheComponent::remove(ReadHandle&& handle) {
   stats_->removeByHandle_.throughput_.successes_.inc();
   auto _ = std::move(handle);
   co_return folly::unit;
+}
+
+folly::coro::Task<std::vector<UnitResult>> RAMCacheComponent::removeBatch(
+    std::vector<ReadHandle>& handles) {
+  std::vector<UnitResult> results;
+  results.reserve(handles.size());
+  // Memory of the items whose last reference these handles were: handed
+  // back to the allocator together, after the loop.
+  std::vector<void*> memory;
+  memory.reserve(handles.size());
+
+  for (auto& handle : handles) {
+    stats_->removeByHandle_.throughput_.calls_.inc();
+    if (!handle) {
+      stats_->removeByHandle_.throughput_.errors_.inc();
+      results.push_back(makeError(Error::Code::INVALID_ARGUMENTS,
+                                  "removing empty ReadHandle"));
+      continue;
+    }
+    try {
+      auto* implItem = getImplItemFromHandle(handle);
+      {
+        LruAllocator::ReadHandle implHandle = cache_->acquire(implItem);
+        if (!implHandle) {
+          XLOG(DFATAL) << "Evicting item that has an outstanding reference";
+          stats_->removeByHandle_.throughput_.errors_.inc();
+          results.push_back(
+              makeError(Error::Code::REMOVE_FAILED, "item is being evicted"));
+          continue;
+        }
+        cache_->remove(implHandle);
+      }
+
+      // What ~Handle does, with one difference: when this was the last
+      // reference, the item is released without its memory being freed.
+      // (Naming an item as the one to recycle makes the allocator do
+      // everything else and leave the memory to the caller, as it does for
+      // an eviction that reuses the memory.)
+      auto& genericItem = getRAMCacheItem(implItem);
+      const bool last = genericItem.decrementRefCount(*this);
+      releaseHandle(std::move(handle));
+      if (last) {
+        stats_->release_.throughput_.calls_.inc();
+        genericItem.~RAMCacheItem();
+        cache_->releaseBackToAllocator(*implItem, RemoveContext::kNormal,
+                                       /* nascent */ false,
+                                       /* toRecycle */ implItem);
+        memory.push_back(implItem);
+        stats_->release_.throughput_.successes_.inc();
+      }
+      stats_->removeByHandle_.throughput_.successes_.inc();
+      results.push_back(folly::unit);
+    } catch (const std::exception& e) {
+      stats_->removeByHandle_.throughput_.errors_.inc();
+      results.push_back(makeError(Error::Code::REMOVE_FAILED, e.what()));
+    }
+  }
+
+  if (!memory.empty()) {
+    try {
+      cache_->allocator_->freeBatch(
+          folly::Range<void* const*>(memory.data(), memory.size()));
+    } catch (const std::exception& e) {
+      XLOG(DFATAL) << "Failed to free the memory of removed items: "
+                   << e.what();
+    }
+  }
+  co_return results;
 }
 
 RAMCacheComponent::RAMCacheComponent(

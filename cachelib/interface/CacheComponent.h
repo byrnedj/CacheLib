@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "cachelib/common/Time.h"
 #include "cachelib/interface/CacheItem.h"
@@ -31,6 +32,57 @@
 #include "cachelib/interface/Stats.h"
 
 namespace facebook::cachelib::interface {
+
+/**
+ * What a background mover asks of CacheComponent::evictionCandidates().
+ */
+struct EvictionCandidateRequest {
+  // The most items to return.
+  size_t maxItems{32};
+
+  // Offer nothing until at least this many items have to go, so that a mover
+  // which pays per batch gets whole batches. A part whose entire free target
+  // is fewer items than this offers them once it is completely full.
+  size_t minItems{1};
+
+  // The share of its capacity the component should have free. It offers
+  // candidates only while it is below this, and only as many as it takes to
+  // get there. A component made of parts that fill up separately (the
+  // allocation classes of a RAM cache) applies it to each part.
+  double freeTarget{0.02};
+
+  // Candidates from earlier calls that the caller still holds: neither
+  // removed nor returned yet. They still take up space in the component, so
+  // it counts them as gone already when it works out how many more have to
+  // go. A caller with several rounds in progress passes their total, or each
+  // round is offered the items the others are about to free.
+  size_t held{0};
+};
+
+/**
+ * What CacheComponent::evictionCandidates() returns.
+ */
+struct EvictionCandidates {
+  // Coldest first, handle-backed, each claimed for the caller.
+  std::vector<ReadDescriptor> items;
+
+  // How many more items would have to go to reach the free target once
+  // `items` (and request.held) are gone. 0 for a caller that keeps up; a
+  // number that stays at maxItems or more, call after call, says one caller
+  // is not enough.
+  size_t backlog{0};
+};
+
+/**
+ * The arguments of CacheComponent::allocate() for one item of
+ * CacheComponent::allocateBatch().
+ */
+struct AllocateRequest {
+  Key key;
+  uint32_t size{0};
+  uint32_t creationTime{0};
+  uint32_t ttlSecs{0};
+};
 
 /**
  * A cache that manages a section of storage.
@@ -79,6 +131,21 @@ class CacheComponent {
       Key key, uint32_t size, uint32_t creationTime, uint32_t ttlSecs) = 0;
 
   /**
+   * Allocate space for several new items: what allocate() does, for each of
+   * them. A component overrides this when a batch costs it less than its
+   * items one by one (a mover that brings a batch of items into the
+   * component is the caller it is for); the default calls allocate() in a
+   * loop.
+   *
+   * @param requests the arguments of allocate() for each item. The keys must
+   * stay valid until the task completes.
+   * @return one result per request, in the order given: what allocate() would
+   * have returned for it
+   */
+  virtual folly::coro::Task<std::vector<Result<AllocatedDescriptor>>>
+  allocateBatch(std::vector<AllocateRequest> requests);
+
+  /**
    * Insert an item into cache using the AllocatedHandle released from the
    * AllocatedDescriptor returned by allocate().
    * If inserted, the AllocatedHandle is no longer usable (moved out).  If not
@@ -107,6 +174,26 @@ class CacheComponent {
    */
   virtual folly::coro::Task<Result<std::optional<AllocatedHandle>>>
   insertOrReplace(AllocatedHandle&& handle) = 0;
+
+  /**
+   * Insert several items, each replacing the item with its key if there is
+   * one: what insertOrReplace() does, for each of them, in the order given.
+   * A component overrides this when a batch costs it less than its items one
+   * by one; the default calls insertOrReplace() in a loop.
+   *
+   * There is no moment at which the whole batch becomes visible: a lookup
+   * that runs meanwhile finds the items inserted so far.
+   *
+   * @param handles AllocatedHandles released from the descriptors returned by
+   * allocate() or allocateBatch(). They must stay alive until the task
+   * completes. Afterwards the handle of every inserted item is empty (moved
+   * out); whether the handle of an item that was not inserted is still usable
+   * is implementation-defined, as for insertOrReplace().
+   * @return one result per handle, in the order given: what insertOrReplace()
+   * would have returned for it
+   */
+  virtual folly::coro::Task<std::vector<Result<std::optional<AllocatedHandle>>>>
+  insertOrReplaceBatch(std::vector<AllocatedHandle>& handles);
 
   /**
    * Find an item in cache. Returns a descriptor if found, std::nullopt
@@ -152,6 +239,53 @@ class CacheComponent {
   virtual folly::coro::AsyncGenerator<ReadDescriptor> iterator() = 0;
 
   /**
+   * The items this component would evict next, for a background mover to move
+   * elsewhere before an insert has to evict them.
+   *
+   * Returns no items while the component has request.freeTarget of its
+   * capacity free, or is fewer than request.minItems items short of that.
+   * Otherwise it returns up to request.maxItems items, coldest first, each
+   * claimed for the caller: the item is taken out of the component's eviction
+   * order, so until the caller is done with it the component neither evicts
+   * it nor offers it again, to this caller or another. A claimed item stays
+   * in the cache: readers find it and a mutation can remove or replace it.
+   * The descriptors are handle-backed.
+   *
+   * The caller ends each claim in one of two ways:
+   *   - it copies the item elsewhere and passes the released handle to
+   *     remove(), or
+   *   - it passes the handle to returnEvictionCandidates(), which puts the
+   *     item back in the eviction order.
+   * A claimed item whose handle is merely dropped stays in the cache but is
+   * never evicted, so every path of the caller must do one or the other.
+   *
+   * Expired items are offered too; they should be removed, not moved. Items
+   * somebody else holds are not offered.
+   *
+   * The default is for components that cannot claim an item in place.
+   *
+   * @param request how many items to return and the free space to aim for
+   * @return the candidates (possibly none) and the backlog, or UNIMPLEMENTED
+   */
+  virtual folly::coro::Task<Result<EvictionCandidates>> evictionCandidates(
+      EvictionCandidateRequest request);
+
+  /**
+   * Give back candidates from evictionCandidates() that the caller is not
+   * going to remove. Each item that is still in the cache re-enters the
+   * eviction order, as an item used just now, so a candidate that keeps
+   * coming back is not the first one offered again. Empty handles are
+   * skipped.
+   *
+   * The default drops the handles, which is all a component whose
+   * candidates keep their place in the eviction order has to do.
+   *
+   * @param candidates released handles of the candidates; left empty
+   */
+  virtual void returnEvictionCandidates(
+      std::vector<ReadHandle>&& candidates) noexcept;
+
+  /**
    * Remove an item from cache if it is present.
    * @param key cache item key
    * @return a bool indicating whether the item was removed or an error result
@@ -165,6 +299,21 @@ class CacheComponent {
    * @return folly::unit if the item was removed or an error result otherwise
    */
   virtual folly::coro::Task<UnitResult> remove(ReadHandle&& handle) = 0;
+
+  /**
+   * Remove several items from cache: what remove(handle) does, for each of
+   * them. A component overrides this when a batch costs it less than its
+   * items one by one; the default calls remove(handle) in a loop.
+   *
+   * @param handles cache item handles. They must stay alive until the task
+   * completes. Afterwards the handle of every removed item is empty (moved
+   * out); a component may leave the handle of an item it could not remove
+   * usable.
+   * @return one result per handle, in the order given: folly::unit if the item
+   * was removed or an error result otherwise
+   */
+  virtual folly::coro::Task<std::vector<UnitResult>> removeBatch(
+      std::vector<ReadHandle>& handles);
 
   /**
    * Shut down the cache component. Persists state if the component was
