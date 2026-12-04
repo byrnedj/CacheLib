@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/CPortability.h>
+#include <folly/Range.h>
 #include <folly/lang/Aligned.h>
 #include <folly/synchronization/DistributedMutex.h>
 
@@ -121,6 +122,18 @@ class AllocationClass {
   //          to this slab class to make further allocations out of it.
   void* allocate();
 
+  // allocate several chunks of allocationSize_ under one hold of the lock,
+  // for a caller that would otherwise take it once per allocation.
+  //
+  // @param count  the most allocations to make. Everything the count covers
+  //               happens under one hold, so the caller keeps it small enough
+  //               for the threads waiting on this class.
+  // @param out    the allocations are appended here
+  // @return  the number of allocations appended. Fewer than count means the
+  //          class has no free memory left; the caller will have to add a
+  //          slab to make further allocations out of it.
+  size_t allocateBatch(size_t count, std::vector<void*>& out);
+
   // @param ctx     release context for the slab owning this alloc
   // @param memory  memory to check
   //
@@ -221,6 +234,15 @@ class AllocationClass {
   // this slab class.
   void free(void* memory);
 
+  // release several allocations back to the slab class under one hold of its
+  // lock, for a caller that would otherwise take it once per allocation
+  // while allocations from other threads wait on it.
+  //
+  // @param memories  allocations of this slab class.
+  // @throws std::invalid_argument if one of them does not belong to a slab of
+  // this slab class. None is released in that case.
+  void freeBatch(folly::Range<void* const*> memories);
+
   // acquires a new slab for this allocation class.
   // @param slab    a new slab to be added. This can NOT be nullptr.
   void addSlab(Slab* slab);
@@ -229,6 +251,16 @@ class AllocationClass {
   // @param slab    a new slab to be added. This can NOT be nullptr.
   // @return  new allocation. This cannot fail.
   void* addSlabAndAllocate(Slab* slab);
+
+  // acquires a new slab and makes up to count allocations right away, under
+  // the hold of the lock that adds the slab.
+  // @param slab    a new slab to be added. This can NOT be nullptr.
+  // @param count   the most allocations to make; at least 1.
+  // @param out     the allocations are appended here
+  // @return  the number of allocations appended; at least 1.
+  size_t addSlabAndAllocateBatch(Slab* slab,
+                                 size_t count,
+                                 std::vector<void*>& out);
 
   // Releasing a slab is a two step process.
   // 1. Mark a slab for release, by calling `startSlabRelease`.
@@ -382,6 +414,17 @@ class AllocationClass {
   //         slabReleaseAllocMap_
   bool isAllocFreedLocked(const SlabReleaseContext& ctx, void* memory) const;
 
+  // @return the header of the slab the memory is in.
+  // @throws std::invalid_argument if the memory does not belong to a slab of
+  // this slab class.
+  const SlabHeader* getHeaderForFree(const void* memory) const;
+
+  // Puts an allocation of this class on the free list, or marks it freed if
+  // its slab is being released. Must be called with lock_ held.
+  //
+  // @param header  what getHeaderForFree() returned for the memory
+  void freeLocked(const SlabHeader* header, void* memory);
+
   // Checks if the memory belongs to a slab being released, and if that slab
   // matches with the provided release context.
   //
@@ -424,6 +467,12 @@ class AllocationClass {
   //          don't have any free memory. The caller will have to add a slab
   //          to this slab class to make further allocations out of it.
   void* allocateLocked();
+
+  // allocateLocked() up to count times. Must be called with lock_ held, and
+  // with room for count more entries reserved in out.
+  //
+  // @return  the number of allocations appended to out
+  size_t allocateBatchLocked(size_t count, std::vector<void*>& out);
 
   // lock for serializing access to currSlab_, currOffset_, allocatedSlabs_,
   // freeSlabs_, freedAllocations_.

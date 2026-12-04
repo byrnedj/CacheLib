@@ -173,6 +173,23 @@ class MemoryPool {
   // @throw  std::invalid_argument if size is invalid.
   void* allocate(uint32_t size);
 
+  // allocates several chunks of one allocation class, taking the class's
+  // lock once per perLockHold allocations instead of once per allocation.
+  // Like allocate(), it gives the class slabs while the pool has any left.
+  //
+  // @param cid          the allocation class
+  // @param count        the number of allocations wanted
+  // @param perLockHold  the most allocations to make under one hold of the
+  //                     class's lock; 0 for all of them under one hold
+  // @param out          the allocations are appended here
+  // @return the number of allocations appended; fewer than count when the
+  //         pool has no memory left for the class.
+  // @throw  std::invalid_argument if the class id is invalid.
+  size_t allocateBatch(ClassId cid,
+                       size_t count,
+                       size_t perLockHold,
+                       std::vector<void*>& out);
+
   // Allocate a slab with zeroed memory
   //
   // @return pointer to allocation or nullptr on failure to allocate.
@@ -190,6 +207,14 @@ class MemoryPool {
   // @throw std::invalid_argument if the memory does not belong to this pool.
   // @throw std::run_time_error if the slab class information is corrupted.
   void free(void* memory);
+
+  // free several allocations back to the pool. Allocations of the same class
+  // that follow one another are freed under one hold of that class's lock, so
+  // a caller that passes them grouped by class takes each lock once.
+  //
+  // @param memories  pointers to the memory to be freed
+  // @throw as free(). The allocations before the one that throws are freed.
+  void freeBatch(folly::Range<void* const*> memories);
 
   // resize the memory pool. This only adjusts the Pool size. It does not
   // release the slabs back to the SlabAllocator if the new size is less than

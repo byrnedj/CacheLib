@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "cachelib/allocator/memory/AllocationClass.h"
@@ -179,6 +180,106 @@ TEST_F(AllocationClassTest, BadFree) {
   setSlabHeaderClassId(header, 6); // belongs to diff class.
   void* memory = slab->memoryAtOffset(folly::Random::rand32() % Slab::kSize);
   ASSERT_THROW(ac.free(memory), std::invalid_argument);
+}
+
+TEST_F(AllocationClassTest, AllocateBatch) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  const ClassId cid = 5;
+  AllocationClass ac(cid, pid, getRandomAllocSize(), *slabAlloc);
+  const size_t perSlab = ac.getAllocsPerSlab();
+
+  // nothing to allocate from yet.
+  std::vector<void*> allocations;
+  ASSERT_EQ(ac.allocateBatch(4, allocations), 0ULL);
+  ASSERT_TRUE(allocations.empty());
+
+  // a slab, and the first allocations with it.
+  auto* slab = slabAlloc->makeNewSlab(pid);
+  const size_t first = std::min<size_t>(perSlab, 3);
+  ASSERT_EQ(ac.addSlabAndAllocateBatch(slab, first, allocations), first);
+  ASSERT_EQ(allocations.size(), first);
+
+  // a batch of none allocates none.
+  ASSERT_EQ(ac.allocateBatch(0, allocations), 0ULL);
+
+  // more than the slab has left: what is left, appended.
+  ASSERT_EQ(ac.allocateBatch(perSlab + 10, allocations), perSlab - first);
+  ASSERT_EQ(allocations.size(), perSlab);
+  ASSERT_TRUE(ac.isFull());
+  ASSERT_EQ(ac.allocateBatch(1, allocations), 0ULL);
+  ASSERT_EQ(ac.getStats().activeAllocs, perSlab);
+  ASSERT_EQ(ac.getStats().freeAllocs, 0ULL);
+
+  // every allocation is its own piece of the slab.
+  std::set<void*> distinct(allocations.begin(), allocations.end());
+  ASSERT_EQ(distinct.size(), perSlab);
+  for (void* allocation : allocations) {
+    ASSERT_EQ(slabAlloc->getSlabForMemory(allocation), slab);
+    ASSERT_EQ(slabAlloc->getSlabHeader(allocation)->getClassId(), cid);
+  }
+
+  // freed allocations are the ones a batch hands out again.
+  const size_t nFreed = std::min<size_t>(perSlab, 5);
+  std::vector<void*> freed(allocations.begin(), allocations.begin() + nFreed);
+  ac.freeBatch(folly::range(freed));
+  std::vector<void*> again;
+  ASSERT_EQ(ac.allocateBatch(nFreed + 1, again), nFreed);
+  std::sort(freed.begin(), freed.end());
+  std::sort(again.begin(), again.end());
+  ASSERT_EQ(freed, again);
+  ASSERT_EQ(ac.getStats().activeAllocs, perSlab);
+}
+
+TEST_F(AllocationClassTest, FreeBatch) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  const ClassId cid = 5;
+  AllocationClass ac(cid, pid, getRandomAllocSize(), *slabAlloc);
+  ac.addSlab(slabAlloc->makeNewSlab(pid));
+
+  // use up the slab.
+  std::vector<void*> allocations;
+  while (auto* allocation = ac.allocate()) {
+    allocations.push_back(allocation);
+  }
+  ASSERT_EQ(allocations.size(), ac.getAllocsPerSlab());
+  ASSERT_TRUE(ac.isFull());
+
+  // an empty batch frees nothing.
+  ac.freeBatch({});
+  ASSERT_EQ(ac.allocate(), nullptr);
+
+  // a batch with memory of another class in it throws, and frees none of
+  // the allocations that were fine.
+  auto otherSlab = slabAlloc->makeNewSlab(pid);
+  setSlabHeaderClassId(slabAlloc->getSlabHeader(otherSlab), 6);
+  const size_t nFreed = std::min<size_t>(allocations.size(), 7);
+  std::vector<void*> batch(allocations.end() - nFreed, allocations.end());
+  auto badBatch = batch;
+  badBatch.push_back(otherSlab->memoryAtOffset(0));
+  ASSERT_THROW(ac.freeBatch(folly::range(badBatch)), std::invalid_argument);
+  ASSERT_EQ(ac.allocate(), nullptr);
+  ASSERT_EQ(ac.getStats().freeAllocs, 0ULL);
+
+  // freeing the batch makes exactly those allocations available again.
+  ac.freeBatch(folly::range(batch));
+  ASSERT_FALSE(ac.isFull());
+  ASSERT_EQ(ac.getStats().freeAllocs, nFreed);
+  ASSERT_EQ(ac.getStats().activeAllocs, allocations.size() - nFreed);
+  for (size_t i = 0; i < nFreed; i++) {
+    auto* allocation = ac.allocate();
+    ASSERT_NE(allocation, nullptr);
+    auto it = std::find(batch.begin(), batch.end(), allocation);
+    ASSERT_NE(it, batch.end());
+    batch.erase(it);
+  }
+  ASSERT_EQ(ac.allocate(), nullptr);
+
+  // and the whole slab in one batch.
+  ac.freeBatch(folly::range(allocations));
+  ASSERT_EQ(ac.getStats().freeAllocs, allocations.size());
+  ASSERT_EQ(ac.getStats().activeAllocs, 0ULL);
 }
 
 TEST_F(AllocationClassTest, AddReleaseSlab) {

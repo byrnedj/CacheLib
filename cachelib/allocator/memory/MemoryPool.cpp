@@ -414,12 +414,94 @@ bool MemoryPool::atSlabCapLocked(const AllocationClass& ac) {
   return true;
 }
 
+size_t MemoryPool::allocateBatch(ClassId cid,
+                                 size_t count,
+                                 size_t perLockHold,
+                                 std::vector<void*>& out) {
+  auto& ac = getAllocationClassFor(cid);
+  const auto allocSize = ac.getAllocSize();
+  if (perLockHold == 0) {
+    perLockHold = count;
+  }
+  out.reserve(out.size() + count);
+
+  size_t allocated = 0;
+  // one hold of the class's lock; false when the class had less than asked
+  const auto allocateSome = [&]() {
+    const size_t want = std::min(perLockHold, count - allocated);
+    const size_t got = ac.allocateBatch(want, out);
+    currAllocSize_ += got * allocSize;
+    allocated += got;
+    return got == want;
+  };
+
+  while (allocated < count && allocateSome()) {
+  }
+  if (allocated == count) {
+    return allocated;
+  }
+
+  // The class is out of memory: from here on as allocate() does, a slab at a
+  // time for as long as the pool has one.
+  if (allSlabsAllocated()) {
+    return allocated;
+  }
+
+  if (slabCapsActive_.load(std::memory_order_acquire) &&
+      classAtSlabCap_[ac.getId()].load(std::memory_order_relaxed)) {
+    slabCapDenials_.fetch_add(1, std::memory_order_relaxed);
+    return allocated;
+  }
+
+  LockHolder l(lock_);
+  while (allocated < count) {
+    if (allocateSome()) {
+      continue;
+    }
+
+    if (atSlabCapLocked(ac)) {
+      break;
+    }
+
+    // see if we have a slab to add to the allocation class.
+    auto slab = getSlabLocked();
+    if (slab == nullptr) {
+      // out of memory
+      break;
+    }
+
+    // add it to the allocation class and allocate from it.
+    const size_t got = ac.addSlabAndAllocateBatch(
+        slab, std::min(perLockHold, count - allocated), out);
+    XDCHECK_NE(0u, got);
+    currAllocSize_ += got * allocSize;
+    allocated += got;
+    if (allSlabsAllocated()) {
+      clearSlabCapsLocked();
+    }
+  }
+  return allocated;
+}
+
 void* MemoryPool::allocateZeroedSlab() { return allocate(Slab::kSize); }
 
 void MemoryPool::free(void* alloc) {
   auto& ac = getAllocationClassFor(alloc);
   ac.free(alloc);
   currAllocSize_ -= ac.getAllocSize();
+}
+
+void MemoryPool::freeBatch(folly::Range<void* const*> allocs) {
+  while (!allocs.empty()) {
+    auto& ac = getAllocationClassFor(allocs.front());
+    size_t run = 1;
+    while (run < allocs.size() && &getAllocationClassFor(allocs[run]) == &ac) {
+      ++run;
+    }
+    ac.freeBatch(allocs.subpiece(0, run));
+    currAllocSize_ -= run * ac.getAllocSize();
+    allocs.advance(run);
+  }
 }
 
 serialization::MemoryPoolObject MemoryPool::saveState() const {

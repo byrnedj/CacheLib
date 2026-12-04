@@ -108,6 +108,15 @@ void* MemoryAllocator::allocate(PoolId id, uint32_t size) {
   return mp.allocate(size);
 }
 
+size_t MemoryAllocator::allocateBatch(PoolId id,
+                                      ClassId cid,
+                                      size_t count,
+                                      size_t perLockHold,
+                                      std::vector<void*>& out) {
+  auto& mp = memoryPoolManager_.getPoolById(id);
+  return mp.allocateBatch(cid, count, perLockHold, out);
+}
+
 void* MemoryAllocator::allocateZeroedSlab(PoolId id) {
   if (!config_.enableZeroedSlabAllocs) {
     throw std::logic_error("Zeroed Slab allcoation is not enabled");
@@ -152,6 +161,18 @@ PoolId MemoryAllocator::getPoolId(std::string_view name) const noexcept {
 void MemoryAllocator::free(void* memory) {
   auto& mp = getMemoryPool(memory);
   mp.free(memory);
+}
+
+void MemoryAllocator::freeBatch(folly::Range<void* const*> memories) {
+  while (!memories.empty()) {
+    auto& mp = getMemoryPool(memories.front());
+    size_t run = 1;
+    while (run < memories.size() && &getMemoryPool(memories[run]) == &mp) {
+      ++run;
+    }
+    mp.freeBatch(memories.subpiece(0, run));
+    memories.advance(run);
+  }
 }
 
 MemoryPool& MemoryAllocator::getMemoryPool(const void* memory) const {

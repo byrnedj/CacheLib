@@ -22,6 +22,7 @@
 #include <cmath>
 #include <memory>
 #include <random>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -279,6 +280,116 @@ TEST_F(MemoryPoolTest, Free) {
     ASSERT_NO_THROW(mp1.free(allocs1[i]));
   }
   ASSERT_EQ(before, mp1.getCurrentAllocSize());
+}
+
+TEST_F(MemoryPoolTest, AllocateBatch) {
+  auto slabAlloc = createSlabAllocator(35);
+  const PoolId id = 5;
+  // one class, three slabs of it.
+  const uint32_t allocSize = 64 * 1024;
+  const size_t perSlab = Slab::kSize / allocSize;
+  const size_t nSlabs = 3;
+  MemoryPool mp(id, nSlabs * Slab::kSize, *slabAlloc, {allocSize});
+  const ClassId cid = mp.getAllocationClassId(allocSize);
+
+  // across a slab boundary, a few allocations per hold of the class's lock:
+  // the pool gives the class its second slab on the way.
+  std::vector<void*> allocations;
+  const size_t first = perSlab + perSlab / 2;
+  ASSERT_EQ(mp.allocateBatch(cid, first, 5, allocations), first);
+  ASSERT_EQ(allocations.size(), first);
+  ASSERT_EQ(mp.getCurrentAllocSize(), first * allocSize);
+  ASSERT_EQ(mp.getCurrentUsedSize(), 2 * Slab::kSize);
+
+  // more than the pool has: everything it has left, under one hold each.
+  const size_t rest = nSlabs * perSlab - first;
+  ASSERT_EQ(mp.allocateBatch(cid, rest + 7, 0, allocations), rest);
+  ASSERT_EQ(allocations.size(), nSlabs * perSlab);
+  ASSERT_EQ(mp.getCurrentAllocSize(), nSlabs * perSlab * allocSize);
+  ASSERT_TRUE(mp.allSlabsAllocated());
+
+  // and nothing after that, as for a single allocation.
+  ASSERT_EQ(mp.allocateBatch(cid, 4, 2, allocations), 0ULL);
+  ASSERT_EQ(mp.allocate(allocSize), nullptr);
+
+  // every allocation is distinct and of this pool and class.
+  std::set<void*> distinct(allocations.begin(), allocations.end());
+  ASSERT_EQ(distinct.size(), nSlabs * perSlab);
+  for (void* allocation : allocations) {
+    const auto* header = slabAlloc->getSlabHeader(allocation);
+    ASSERT_EQ(header->getPoolId(), id);
+    ASSERT_EQ(header->getClassId(), cid);
+  }
+
+  // what is freed can be allocated as a batch again.
+  const size_t nFreed = 9;
+  std::vector<void*> freed(allocations.end() - nFreed, allocations.end());
+  mp.freeBatch(folly::range(freed));
+  std::vector<void*> again;
+  ASSERT_EQ(mp.allocateBatch(cid, nFreed + 3, 4, again), nFreed);
+  std::sort(freed.begin(), freed.end());
+  std::sort(again.begin(), again.end());
+  ASSERT_EQ(freed, again);
+  ASSERT_EQ(mp.getCurrentAllocSize(), nSlabs * perSlab * allocSize);
+
+  // a class the pool does not have.
+  ASSERT_THROW(mp.allocateBatch(static_cast<ClassId>(cid + 1), 1, 1, again),
+               std::invalid_argument);
+}
+
+TEST_F(MemoryPoolTest, FreeBatch) {
+  auto slabAlloc = createSlabAllocator(35);
+  auto usable = slabAlloc->getNumUsableSlabs();
+
+  PoolId id1 = 5;
+  PoolId id2 = 6;
+  auto allocSizes = getRandomAllocSizes(10);
+  size_t poolSize1 = usable / 2 * Slab::kSize;
+  size_t poolSize2 = (usable - usable / 2) * Slab::kSize;
+
+  MemoryPool mp1(id1, poolSize1, *slabAlloc, allocSizes);
+  MemoryPool mp2(id2, poolSize2, *slabAlloc, allocSizes);
+
+  // allocations of random sizes, so the batch mixes the classes in no
+  // particular order. Few enough that the pool has a slab for each class
+  // they fall into.
+  const int nallocs = 10;
+  Allocs allocs1;
+  const auto before = mp1.getCurrentAllocSize();
+  for (int i = 0; i < nallocs; i++) {
+    const uint32_t randomSize =
+        folly::Random::rand32() % *allocSizes.rbegin() + 1;
+    void* memory = mp1.allocate(randomSize);
+    ASSERT_NE(memory, nullptr);
+    allocs1.push_back(memory);
+  }
+  const auto after = mp1.getCurrentAllocSize();
+  ASSERT_GT(after, before);
+
+  // an empty batch frees nothing.
+  mp1.freeBatch({});
+  ASSERT_EQ(after, mp1.getCurrentAllocSize());
+
+  // a batch that belongs to another pool throws.
+  ASSERT_THROW(mp2.freeBatch(folly::range(allocs1)), std::invalid_argument);
+  ASSERT_EQ(after, mp1.getCurrentAllocSize());
+
+  // freeing the first half and then the rest restores the pool's alloc
+  // size.
+  const auto half = allocs1.size() / 2;
+  size_t halfSize = 0;
+  for (size_t i = 0; i < half; i++) {
+    halfSize += slabAlloc->getSlabHeader(allocs1[i])->getAllocSize();
+  }
+  ASSERT_NO_THROW(mp1.freeBatch(folly::range(allocs1).subpiece(0, half)));
+  ASSERT_EQ(after - halfSize, mp1.getCurrentAllocSize());
+  ASSERT_NO_THROW(mp1.freeBatch(folly::range(allocs1).subpiece(half)));
+  ASSERT_EQ(before, mp1.getCurrentAllocSize());
+
+  // every allocation can be handed out again.
+  for (const auto& [cid, stats] : mp1.getStats().acStats) {
+    ASSERT_EQ(stats.activeAllocs, 0ULL) << static_cast<int>(cid);
+  }
 }
 
 TEST_F(MemoryPoolTest, Resize) {

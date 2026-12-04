@@ -182,6 +182,19 @@ void* AllocationClass::addSlabAndAllocate(Slab* slab) {
   });
 }
 
+size_t AllocationClass::addSlabAndAllocateBatch(Slab* slab,
+                                                size_t count,
+                                                std::vector<void*>& out) {
+  XDCHECK_NE(nullptr, slab);
+  XDCHECK_NE(0u, count);
+  // no allocation of the vector's while the lock is held
+  out.reserve(out.size() + count);
+  return lock_->lock_combine([this, slab, count, &out]() {
+    addSlabLocked(slab);
+    return allocateBatchLocked(count, out);
+  });
+}
+
 void* AllocationClass::allocateFromCurrentSlabLocked() noexcept {
   XDCHECK(canAllocateFromCurrentSlabLocked());
   void* ret = currSlab_->memoryAtOffset(currOffset_);
@@ -200,6 +213,30 @@ void* AllocationClass::allocate() {
     return nullptr;
   }
   return lock_->lock_combine([this]() -> void* { return allocateLocked(); });
+}
+
+size_t AllocationClass::allocateBatch(size_t count, std::vector<void*>& out) {
+  if (count == 0 || !canAllocate_) {
+    return 0;
+  }
+  // no allocation of the vector's while the lock is held
+  out.reserve(out.size() + count);
+  return lock_->lock_combine(
+      [this, count, &out]() { return allocateBatchLocked(count, out); });
+}
+
+size_t AllocationClass::allocateBatchLocked(size_t count,
+                                            std::vector<void*>& out) {
+  size_t allocated = 0;
+  while (allocated < count) {
+    void* alloc = allocateLocked();
+    if (alloc == nullptr) {
+      break;
+    }
+    out.push_back(alloc);
+    ++allocated;
+  }
+  return allocated;
 }
 
 void* AllocationClass::allocateLocked() {
@@ -672,9 +709,8 @@ void AllocationClass::processAllocForRelease(
   });
 }
 
-void AllocationClass::free(void* memory) {
+const SlabHeader* AllocationClass::getHeaderForFree(const void* memory) const {
   const auto* header = slabAlloc_.getSlabHeader(memory);
-  auto* slab = slabAlloc_.getSlabForMemory(memory);
   if (header == nullptr || header->getClassId() != classId_) {
     throw std::invalid_argument(fmt::format(
         "trying to free memory {} (with ClassId {}), not belonging to this "
@@ -682,35 +718,56 @@ void AllocationClass::free(void* memory) {
         memory, header ? header->getClassId() : Slab::kInvalidClassId,
         classId_));
   }
+  return header;
+}
 
-  const auto slabPtrVal = getSlabPtrValue(slab);
-  lock_->lock_combine([this, header, slab, memory, slabPtrVal]() {
-    // check under the lock we actually add the allocation back to the free list
-    if (header->isMarkedForRelease()) {
-      auto it = slabReleaseAllocMap_.find(slabPtrVal);
+void AllocationClass::freeLocked(const SlabHeader* header, void* memory) {
+  // check under the lock we actually add the allocation back to the free list
+  if (header->isMarkedForRelease()) {
+    auto* slab = slabAlloc_.getSlabForMemory(memory);
+    auto it = slabReleaseAllocMap_.find(getSlabPtrValue(slab));
 
-      // this should not happen.
-      if (it == slabReleaseAllocMap_.end()) {
-        throw std::runtime_error(fmt::format(
-            "Invalid slabReleaseAllocMap "
-            "state when attempting to free an allocation. Memory: {}",
-            memory));
-      }
-
-      auto& allocState = it->second;
-      const auto idx = getAllocIdx(slab, memory);
-      if (allocState[idx]) {
-        throw std::invalid_argument(
-            fmt::format("Allocation {} is already marked as free", memory));
-      }
-      slabAlloc_.asanPoisonMemoryRegion(memory, allocationSize_);
-      allocState[idx] = true;
-      return;
+    // this should not happen.
+    if (it == slabReleaseAllocMap_.end()) {
+      throw std::runtime_error(fmt::format(
+          "Invalid slabReleaseAllocMap "
+          "state when attempting to free an allocation. Memory: {}",
+          memory));
     }
 
-    // TODO add checks here to ensure that we dont double free in debug mode.
-    freedAllocations_.insert(*reinterpret_cast<FreeAlloc*>(memory));
-    canAllocate_ = true;
+    auto& allocState = it->second;
+    const auto idx = getAllocIdx(slab, memory);
+    if (allocState[idx]) {
+      throw std::invalid_argument(
+          fmt::format("Allocation {} is already marked as free", memory));
+    }
+    slabAlloc_.asanPoisonMemoryRegion(memory, allocationSize_);
+    allocState[idx] = true;
+    return;
+  }
+
+  // TODO add checks here to ensure that we dont double free in debug mode.
+  freedAllocations_.insert(*reinterpret_cast<FreeAlloc*>(memory));
+  canAllocate_ = true;
+}
+
+void AllocationClass::free(void* memory) {
+  const auto* header = getHeaderForFree(memory);
+  lock_->lock_combine([this, header, memory]() { freeLocked(header, memory); });
+}
+
+void AllocationClass::freeBatch(folly::Range<void* const*> memories) {
+  if (memories.empty()) {
+    return;
+  }
+  // All of them or none: check before the first one is freed.
+  for (void* memory : memories) {
+    getHeaderForFree(memory);
+  }
+  lock_->lock_combine([this, memories]() {
+    for (void* memory : memories) {
+      freeLocked(slabAlloc_.getSlabHeader(memory), memory);
+    }
   });
 }
 

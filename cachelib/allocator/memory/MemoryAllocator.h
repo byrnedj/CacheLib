@@ -188,6 +188,25 @@ class MemoryAllocator {
   //        invalid.
   void* allocate(PoolId id, uint32_t size);
 
+  // allocates several chunks of one allocation class of a pool: see
+  // MemoryPool::allocateBatch().
+  //
+  // @param id           the pool id to be used for this allocation.
+  // @param cid          the allocation class, from getAllocationClassId()
+  // @param count        the number of allocations wanted
+  // @param perLockHold  the most allocations to make under one hold of the
+  //                     class's lock; 0 for all of them under one hold
+  // @param out          the allocations are appended here
+  // @return the number of allocations appended; fewer than count when
+  //         memory is not available.
+  //
+  // @throw std::invalid_argument if the poolId or the class id is invalid.
+  size_t allocateBatch(PoolId id,
+                       ClassId cid,
+                       size_t count,
+                       size_t perLockHold,
+                       std::vector<void*>& out);
+
   // Allocate a zeroed Slab
   //
   // This guarantees the content of the allocated slab is zero because when
@@ -205,6 +224,15 @@ class MemoryAllocator {
   // @throw std::invalid_argument if the memory does not belong to any active
   //        allocation handed out by this allocator.
   void free(void* memory);
+
+  // free several allocations back to the allocator. Allocations of the same
+  // pool and class that follow one another are freed under one hold of that
+  // class's lock: see MemoryPool::freeBatch().
+  //
+  // @throw std::invalid_argument if one of them does not belong to any active
+  //        allocation handed out by this allocator. The allocations before
+  //        it are freed.
+  void freeBatch(folly::Range<void* const*> memories);
 
   // Memory pool interface. The memory pools must be established before the
   // first allocation happens. Currently we dont support adding / removing
