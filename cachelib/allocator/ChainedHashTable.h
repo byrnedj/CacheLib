@@ -151,6 +151,11 @@ class ChainedHashTable {
     // gets the bucket for the key by using the corresponding hash function.
     BucketId getBucket(Key k) const noexcept;
 
+    // Starts loading the bucket a key hashes to into the CPU cache.
+    void prefetchBucket(Key k) const noexcept {
+      __builtin_prefetch(&hashTable_[getBucket(k)]);
+    }
+
     // Call 'func' on each element in the given bucket.
     //
     // @param bucket  the bucket id to fetch.
@@ -454,6 +459,13 @@ class ChainedHashTable {
     // @throw std::overflow_error is the maximum item refcount is execeeded by
     //        creating this item handle.
     Handle insertOrReplace(T& node);
+
+    // Starts loading the bucket a key hashes to into the CPU cache, for a
+    // caller that is about to insert, remove or look up several keys: the
+    // buckets of a large table are a cache miss each, and asking for all of
+    // them first lets the misses overlap instead of following one another.
+    // Changes nothing in the table and takes no lock.
+    void prefetch(Key key) const noexcept { ht_.prefetchBucket(key); }
 
     // replaces a node into the hash table, only if another node exists with
     // the same key and is marked accessible.

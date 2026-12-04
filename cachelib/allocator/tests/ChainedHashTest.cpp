@@ -295,6 +295,31 @@ auto makeFindByKey(ChainedHashTest::Container& c) {
   return [&c](folly::StringPiece key) -> Handle { return c.find(key); };
 }
 
+TEST_F(ChainedHashTest, Prefetch) {
+  Container c;
+  // a key that hashes somewhere in an empty table.
+  c.prefetch("nothing here");
+
+  auto nodes = createSimpleContainer(c);
+  const auto before = iterateAndGetKeys(c);
+  const auto keysBefore = c.getStats().numKeys;
+
+  // the bucket of every key in the table, and of keys that are not there:
+  // nothing in the table changes.
+  for (const auto& node : nodes) {
+    c.prefetch(node->getKey());
+  }
+  for (int i = 0; i < 100; i++) {
+    c.prefetch(getRandomNewKey(c));
+  }
+  ASSERT_EQ(c.getStats().numKeys, keysBefore);
+  ASSERT_EQ(iterateAndGetKeys(c), before);
+  for (const auto& node : nodes) {
+    checkNodeAccessible(*node);
+    ASSERT_EQ(c.find(node->getKey()).get(), node.get());
+  }
+}
+
 TEST_F(ChainedHashTest, LockGroupIteratorEmpty) {
   Container c;
   auto it = c.beginLockGroup(makeTryHandleMaker(), makeFindByKey(c));

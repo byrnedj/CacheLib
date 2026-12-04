@@ -335,6 +335,18 @@ class MMLru {
     //          is unchanged.
     bool add(T& node) noexcept;
 
+    // adds several nodes under one hold of the container's lock, for a caller
+    // that would otherwise take it once per node. Each node goes where add()
+    // would put it, in the order given. Everything in [begin, end) happens
+    // under one hold, so the caller keeps the range short enough for the
+    // threads waiting on this container.
+    //
+    // @param begin, end  a range of T*
+    // @return  the number of nodes added. A node that was already in the
+    //          container is left as it is and not counted.
+    template <typename It>
+    uint32_t addBatch(It begin, It end) noexcept;
+
     // removes the node from the lru and sets it previous and next to nullptr.
     //
     // @param node  The node to be removed from the container.
@@ -437,6 +449,12 @@ class MMLru {
     // remove node from lru and adjust insertion points
     // @param node          node to remove
     void removeLocked(T& node);
+
+    // links the node where an add belongs. Must be called under the lru
+    // lock.
+    // @return  false, with nothing changed, if the node was already in the
+    //          container
+    bool addLocked(T& node, Time currTime) noexcept;
 
     // Bit MM_BIT_0 is used to record if the item is in tail. This
     // is used to implement LRU insertion points
@@ -679,20 +697,41 @@ template <typename T, MMLru::Hook<T> T::* HookPtr>
 bool MMLru::Container<T, HookPtr>::add(T& node) noexcept {
   const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
 
-  return lruMutex_->lock_combine([this, &node, currTime]() {
-    if (node.isInMMContainer()) {
-      return false;
+  return lruMutex_->lock_combine(
+      [this, &node, currTime]() { return addLocked(node, currTime); });
+}
+
+template <typename T, MMLru::Hook<T> T::* HookPtr>
+bool MMLru::Container<T, HookPtr>::addLocked(T& node, Time currTime) noexcept {
+  if (node.isInMMContainer()) {
+    return false;
+  }
+  if (config_.lruInsertionPointSpec == 0 || insertionPoint_ == nullptr) {
+    lru_.linkAtHead(node);
+  } else {
+    lru_.insertBefore(*insertionPoint_, node);
+  }
+  node.markInMMContainer();
+  setUpdateTime(node, currTime);
+  unmarkAccessed(node);
+  updateLruInsertionPoint();
+  return true;
+}
+
+template <typename T, MMLru::Hook<T> T::* HookPtr>
+template <typename It>
+uint32_t MMLru::Container<T, HookPtr>::addBatch(It begin, It end) noexcept {
+  if (begin == end) {
+    return 0;
+  }
+  const auto currTime = static_cast<Time>(util::getCurrentTimeSec());
+
+  return lruMutex_->lock_combine([this, begin, end, currTime]() {
+    uint32_t added = 0;
+    for (auto it = begin; it != end; ++it) {
+      added += addLocked(**it, currTime) ? 1 : 0;
     }
-    if (config_.lruInsertionPointSpec == 0 || insertionPoint_ == nullptr) {
-      lru_.linkAtHead(node);
-    } else {
-      lru_.insertBefore(*insertionPoint_, node);
-    }
-    node.markInMMContainer();
-    setUpdateTime(node, currTime);
-    unmarkAccessed(node);
-    updateLruInsertionPoint();
-    return true;
+    return added;
   });
 }
 

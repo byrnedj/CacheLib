@@ -168,6 +168,82 @@ TEST_F(MMLruTest, RecordAccessWrites) {
                      config4.updateOnRead);
 }
 
+TEST_F(MMLruTest, AddBatch) {
+  constexpr int nNodes = 12;
+  using Nodes = std::vector<std::unique_ptr<Node>>;
+  const auto evictionOrder = [](Container& container) {
+    std::vector<int> order;
+    for (auto it = container.getEvictionIterator(); it; ++it) {
+      order.push_back(it->getId());
+    }
+    return order;
+  };
+
+  // With and without an insertion point: a batch leaves the container as
+  // the same nodes added one by one do.
+  for (const uint8_t insertionPointSpec : {0, 1}) {
+    MMLru::Config config;
+    config.lruRefreshTime = 0;
+    config.lruInsertionPointSpec = insertionPointSpec;
+
+    Nodes single;
+    Nodes batched;
+    for (int i = 0; i < nNodes; i++) {
+      single.emplace_back(new Node{i});
+      batched.emplace_back(new Node{i});
+    }
+    Container oneByOne{config, {}};
+    for (auto& node : single) {
+      ASSERT_TRUE(oneByOne.add(*node));
+    }
+
+    Container c{config, {}};
+    std::vector<Node*> batch;
+    // nothing to add.
+    ASSERT_EQ(c.addBatch(batch.begin(), batch.end()), 0u);
+    ASSERT_EQ(c.size(), 0u);
+    // the first five, then the rest.
+    for (int i = 0; i < 5; i++) {
+      batch.push_back(batched[i].get());
+    }
+    ASSERT_EQ(c.addBatch(batch.begin(), batch.end()), 5u);
+    batch.clear();
+    for (int i = 5; i < nNodes; i++) {
+      batch.push_back(batched[i].get());
+    }
+    ASSERT_EQ(c.addBatch(batch.begin(), batch.end()), nNodes - 5u);
+    ASSERT_EQ(c.size(), static_cast<size_t>(nNodes));
+    verifyIterationVariants(c);
+    for (auto& node : batched) {
+      ASSERT_TRUE(node->isInMMContainer());
+    }
+    ASSERT_EQ(evictionOrder(c), evictionOrder(oneByOne));
+    for (int i = 0; i < nNodes; i++) {
+      ASSERT_EQ(batched[i]->isTail(), single[i]->isTail()) << i;
+    }
+
+    // nodes that are in the container already are left where they are and
+    // not counted; the new one among them is added.
+    Node extra{nNodes};
+    const auto before = evictionOrder(c);
+    batch = {batched[2].get(), &extra, batched[7].get()};
+    ASSERT_EQ(c.addBatch(batch.begin(), batch.end()), 1u);
+    ASSERT_EQ(c.size(), nNodes + 1u);
+    ASSERT_TRUE(extra.isInMMContainer());
+    auto without = evictionOrder(c);
+    without.erase(std::find(without.begin(), without.end(), nNodes));
+    ASSERT_EQ(without, before);
+
+    ASSERT_TRUE(c.remove(extra));
+    for (auto& node : batched) {
+      ASSERT_TRUE(c.remove(*node));
+    }
+    for (auto& node : single) {
+      ASSERT_TRUE(oneByOne.remove(*node));
+    }
+  }
+}
+
 TEST_F(MMLruTest, InsertionPointBasic) {
   MMLru::Config config;
   config.lruRefreshTime = 0;

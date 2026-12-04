@@ -2089,6 +2089,97 @@ class CacheAllocator : public CacheBase {
   // within the configured number of attempts.
   Item* findEviction(PoolId pid, ClassId cid);
 
+  // ---------------------------------------------------------------------
+  // Batches, for a mover that brings several items into this cache at a
+  // time (interface::RAMCacheComponent). Each does what the call it is named
+  // after does for one item, with two differences that only a batch can
+  // make: it takes the allocation class's lock and the MM container's lock
+  // once for several items, and it asks for the hash table buckets of its
+  // items ahead of using them.
+
+  struct BatchOptions {
+    // The most items to allocate, to evict or to add to an MM container
+    // under one hold of a lock; 0 for no limit. A hold stays this short so
+    // that a thread waiting on the lock is served within a few items' worth
+    // of work.
+    uint32_t perLockHold{4};
+
+    // Start loading each item's hash table bucket into the CPU cache before
+    // the item gets there. In a large table every bucket is a cache miss;
+    // asked for together, the misses overlap instead of following one
+    // another.
+    bool prefetch{true};
+  };
+
+  // The arguments of allocate() for one item of allocateBatch().
+  struct AllocateBatchEntry {
+    Key key;
+    uint32_t size{0};
+    uint32_t ttlSecs{0};
+    uint32_t creationTime{0};
+  };
+
+  // allocate() for several items of one pool. Memory comes from the
+  // allocation classes several allocations at a time; what they are short of
+  // is made up by evicting, several items at a time as well.
+  //
+  // The allocation latency is not tracked for these.
+  //
+  // @param pid       the pool to allocate from
+  // @param requests  what to allocate; the keys must stay valid for the call
+  // @return one handle per request, in the order given. An empty handle
+  //         means the request was not served here: there was no memory for
+  //         it even after evicting, or allocate() would throw for it. The
+  //         caller can pass it to allocate() for that outcome.
+  std::vector<WriteHandle> allocateBatch(
+      PoolId pid,
+      folly::Range<const AllocateBatchEntry*> requests,
+      const BatchOptions& options);
+
+  // findEviction() for several items: evicts regular items from the cold end
+  // of (pid, cid) and hands their memory to the caller. Chained items and
+  // their parents are stepped over (findEviction() evicts those). With an
+  // NvmCache every eviction needs a put token, so it calls findEviction() per
+  // item then.
+  //
+  // @param count  the number of items to evict
+  // @param out    the memory of each evicted item is appended here
+  // @return the number of items evicted; fewer than count when no more
+  //         candidates were found within the search limit.
+  size_t findEvictionBatch(PoolId pid,
+                           ClassId cid,
+                           size_t count,
+                           const BatchOptions& options,
+                           std::vector<void*>& out);
+
+  // What insertOrReplaceBatch() did with one handle.
+  struct InsertOrReplaceBatchResult {
+    // false if the insert threw; the item is then in neither container
+    bool inserted{false};
+    // the item that was replaced, if there was one
+    WriteHandle replaced;
+  };
+
+  // insertOrReplace() for several items. With an NvmCache it calls
+  // insertOrReplace() per item.
+  //
+  // @param handles  handles of allocated items that are not in the cache yet
+  // @return one result per handle, in the order given
+  // @throw std::invalid_argument if a handle is empty, or its item is
+  //        accessible or in an MM container already; nothing has been
+  //        inserted then
+  std::vector<InsertOrReplaceBatchResult> insertOrReplaceBatch(
+      folly::Range<const WriteHandle*> handles, const BatchOptions& options);
+
+  // Adds the items to the MM container under one hold of its lock if the
+  // container has a batch add, one by one otherwise.
+  //
+  // @return the number of items added; an item already in a container is
+  //         not
+  uint32_t addToMMContainer(MMContainer& mmContainer,
+                            const std::vector<Item*>& items);
+  // ---------------------------------------------------------------------
+
   // Get next eviction candidate from MMContainer, remove from AccessContainer,
   // MMContainer and insert into NVMCache if enabled.
   //
@@ -4529,6 +4620,370 @@ CacheAllocator<CacheTrait>::findEviction(PoolId pid, ClassId cid) {
     }
   }
   return nullptr;
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::findEvictionBatch(
+    PoolId pid,
+    ClassId cid,
+    size_t count,
+    const BatchOptions& options,
+    std::vector<void*>& out) {
+  if (count == 0) {
+    return 0;
+  }
+  const size_t outBefore = out.size();
+  out.reserve(outBefore + count);
+
+  if (nvmCache_ != nullptr) {
+    for (size_t i = 0; i < count; ++i) {
+      auto* memory = findEviction(pid, cid);
+      if (memory == nullptr) {
+        break;
+      }
+      out.push_back(memory);
+    }
+    return out.size() - outBefore;
+  }
+
+  const size_t perHold = options.perLockHold == 0
+                             ? count
+                             : std::min<size_t>(count, options.perLockHold);
+  const bool sharded = isMMContainerSharded();
+  const uint32_t numShards = sharded ? config_.mmContainerShards : 1;
+  // As findEviction(): this many items may be looked at for one eviction. A
+  // hold starts at the tail again, so that is what it may step over.
+  const size_t searchLimit = config_.evictionSearchTries;
+
+  std::vector<Item*> victims;
+  victims.reserve(perHold);
+  size_t remaining = count;
+  // Shards found to have nothing left to evict.
+  uint64_t exhausted = 0;
+  const uint64_t allShards =
+      numShards >= 64 ? ~uint64_t{0} : (uint64_t{1} << numShards) - 1;
+  while (remaining > 0) {
+    uint32_t shard = 0;
+    if (sharded) {
+      shard = pickEvictionShard(pid, cid);
+      while ((exhausted >> shard) & 1) {
+        shard = (shard + 1) & (numShards - 1);
+      }
+    }
+    auto& mmContainer = getMMContainerShard(pid, cid, shard);
+    const size_t want = std::min(remaining, perHold);
+    victims.clear();
+    size_t looked = 0;
+    bool atEnd = false;
+    uint32_t tailTime = 0;
+    mmContainer.withEvictionIterator([this, pid, cid, &mmContainer, &victims,
+                                      &looked, &atEnd, &tailTime, want,
+                                      searchLimit](auto&& itr) {
+      while (itr && victims.size() < want &&
+             (searchLimit == 0 || looked < want + searchLimit)) {
+        ++looked;
+        (*stats_.evictionAttempts)[pid][cid].inc();
+
+        auto* candidate = itr.get();
+        if (candidate->isChainedItem()) {
+          ++itr;
+          continue;
+        }
+
+        if (config_.evictionPredicate &&
+            !config_.evictionPredicate(*candidate)) {
+          ++itr;
+          stats_.evictFiltered.inc();
+          continue;
+        }
+
+        // markForEviction to make sure no other thread is evicting the item
+        // nor holding a handle to that item
+        if (candidate->markForEviction() != MarkForEvictionResult::kSuccess) {
+          stats_.evictFailAC.inc();
+          ++itr;
+          continue;
+        }
+
+        // Nobody can add a chained item to it any more, so this is settled.
+        if (candidate->hasChainedItem()) {
+          candidate->unmarkForEviction();
+          ++itr;
+          continue;
+        }
+
+        // moves the iterator on to the next item
+        mmContainer.remove(itr);
+        victims.push_back(candidate);
+      }
+      atEnd = !itr;
+      tailTime = itr ? itr->getLastAccessTime() : util::getCurrentTimeSec();
+    });
+    if (sharded) {
+      updateTailTimeHint((*mmContainerShards_)[pid][cid].tailTimes[shard],
+                         tailTime);
+    }
+
+    if (options.prefetch) {
+      // The walk read the items; their buckets are still to come.
+      for (const Item* candidate : victims) {
+        accessContainer_->prefetch(candidate->getKey());
+      }
+    }
+    for (Item* candidate : victims) {
+      // What unlinkItemForEviction() does; the MM container part happened
+      // under the hold above.
+      accessContainer_->remove(*candidate, RemoveContext::kEviction,
+                               config_.preRemoveCb);
+      const auto ref = candidate->unmarkForEviction();
+      XDCHECK_EQ(0u, ref);
+
+      recordEvent(AllocatorApiEvent::DRAM_EVICT, candidate->getKey(),
+                  AllocatorApiResult::EVICTED, candidate);
+      (*stats_.regularItemEvictions)[pid][cid].inc();
+
+      // Releases the item (callbacks, stats) but keeps its memory for the
+      // caller.
+      const auto res =
+          releaseBackToAllocator(*candidate, RemoveContext::kEviction,
+                                 /* isNascent */ false, candidate);
+      XDCHECK(res == ReleaseRes::kRecycled);
+      if (res == ReleaseRes::kRecycled) {
+        out.push_back(candidate);
+      }
+    }
+    remaining -= victims.size();
+
+    if (victims.size() == want) {
+      continue;
+    }
+    if (!atEnd) {
+      // Looked as far as the search limit allows without finding enough.
+      break;
+    }
+    exhausted |= uint64_t{1} << shard;
+    if (exhausted == allShards) {
+      break;
+    }
+  }
+  return out.size() - outBefore;
+}
+
+template <typename CacheTrait>
+std::vector<typename CacheAllocator<CacheTrait>::WriteHandle>
+CacheAllocator<CacheTrait>::allocateBatch(
+    PoolId pid,
+    folly::Range<const AllocateBatchEntry*> requests,
+    const BatchOptions& options) {
+  std::vector<WriteHandle> handles(requests.size());
+
+  // The requests by allocation class. One that allocate() would throw for
+  // is left out, and its handle stays empty.
+  struct Slot {
+    uint32_t index;
+    ClassId cid;
+  };
+  std::vector<Slot> slots;
+  slots.reserve(requests.size());
+  for (uint32_t i = 0; i < requests.size(); ++i) {
+    const auto& request = requests[i];
+    if (!KAllocation::isKeyValid(request.key) ||
+        (!config_.allowLargeKeys &&
+         request.key.size() > KAllocation::kKeyMaxLenSmall)) {
+      continue;
+    }
+    try {
+      slots.push_back(
+          {i, allocator_->getAllocationClassId(
+                  pid, Item::getRequiredSize(request.key, request.size))});
+    } catch (const std::invalid_argument&) {
+      // no allocation class holds an item of this size
+    }
+  }
+  std::stable_sort(
+      slots.begin(), slots.end(),
+      [](const Slot& a, const Slot& b) { return a.cid < b.cid; });
+
+  const uint32_t now = util::getCurrentTimeSec();
+  std::vector<void*> memory;
+  for (size_t first = 0; first < slots.size();) {
+    const ClassId cid = slots[first].cid;
+    size_t count = 1;
+    while (first + count < slots.size() && slots[first + count].cid == cid) {
+      ++count;
+    }
+
+    memory.clear();
+    allocator_->allocateBatch(pid, cid, count, options.perLockHold, memory);
+    if (memory.size() < count) {
+      if (backgroundEvictor_.size()) {
+        backgroundEvictor_[BackgroundMover<CacheT>::workerId(
+                               pid, cid, backgroundEvictor_.size())]
+            ->wakeUp();
+      }
+      findEvictionBatch(pid, cid, count - memory.size(), options, memory);
+    }
+
+    size_t used = 0;
+    // Whatever was not turned into an item goes back if one of them throws.
+    SCOPE_FAIL {
+      allocator_->freeBatch(folly::Range<void* const*>(
+          memory.data() + used, memory.size() - used));
+    };
+    for (; used < memory.size(); ++used) {
+      const auto index = slots[first + used].index;
+      const auto& request = requests[index];
+      const uint32_t creationTime =
+          request.creationTime == 0 ? now : request.creationTime;
+      const uint32_t expiryTime =
+          request.ttlSecs == 0 ? 0 : creationTime + request.ttlSecs;
+      (*stats_.allocAttempts)[pid][cid].inc();
+
+      auto handle = acquire(new (memory[used]) Item(
+          request.key, request.size, creationTime, expiryTime));
+      if (handle) {
+        handle.markNascent();
+        (*stats_.fragmentationSize)[pid][cid].add(
+            util::getFragmentation(*this, *handle));
+        if (shouldRecordEvent(AllocatorApiEvent::ALLOCATE, request.key)) {
+          auto eventParams = makeEventRecordParams(handle);
+          eventParams.size = request.size;
+          recordEventWithoutSampling(AllocatorApiEvent::ALLOCATE, request.key,
+                                     AllocatorApiResult::ALLOCATED,
+                                     eventParams);
+        }
+      }
+      handles[index] = std::move(handle);
+    }
+    first += count;
+  }
+  return handles;
+}
+
+template <typename CacheTrait>
+std::vector<typename CacheAllocator<CacheTrait>::InsertOrReplaceBatchResult>
+CacheAllocator<CacheTrait>::insertOrReplaceBatch(
+    folly::Range<const WriteHandle*> handles, const BatchOptions& options) {
+  for (const auto& handle : handles) {
+    if (!handle) {
+      throw std::invalid_argument("Handle is empty");
+    }
+    if (handle->isAccessible()) {
+      throw std::invalid_argument("Handle is already accessible");
+    }
+    if (handle->isInMMContainer()) {
+      throw std::invalid_argument(
+          fmt::format("Invalid state. Node {} was already in the container.",
+                      fmt::ptr(handle.getInternal())));
+    }
+    // The hash table's bucket of each item, asked for while the batch is
+    // still being looked over: by the time an item is inserted its bucket
+    // is in the CPU cache, where one insert after another would wait for
+    // each in turn.
+    if (options.prefetch) {
+      accessContainer_->prefetch(handle->getKey());
+    }
+  }
+
+  std::vector<InsertOrReplaceBatchResult> results(handles.size());
+  if (nvmCache_ != nullptr) {
+    // The NvmCache part of an insert is per key and under a lock of its own.
+    for (size_t i = 0; i < handles.size(); ++i) {
+      try {
+        results[i].replaced = insertOrReplace(handles[i]);
+        results[i].inserted = true;
+      } catch (const std::exception&) {
+      }
+    }
+    return results;
+  }
+
+  // The items by MM container, in the order given within each. The sort
+  // keeps what the unsharded case starts with: one run of everything.
+  struct Slot {
+    uint32_t index;
+    MMContainer* mmContainer;
+  };
+  std::vector<Slot> slots;
+  slots.reserve(handles.size());
+  for (uint32_t i = 0; i < handles.size(); ++i) {
+    slots.push_back({i, &getMMContainer(*handles[i].getInternal())});
+  }
+  std::stable_sort(slots.begin(), slots.end(),
+                   [](const Slot& a, const Slot& b) {
+                     return std::less<MMContainer*>()(a.mmContainer,
+                                                      b.mmContainer);
+                   });
+
+  std::vector<Item*> items;
+  for (size_t first = 0; first < slots.size();) {
+    auto* mmContainer = slots[first].mmContainer;
+    size_t count = 1;
+    while (first + count < slots.size() &&
+           slots[first + count].mmContainer == mmContainer &&
+           (options.perLockHold == 0 || count < options.perLockHold)) {
+      ++count;
+    }
+
+    // As insertOrReplace(): into the MM container before the item becomes
+    // accessible. Find will return it as soon as it is.
+    items.clear();
+    for (size_t i = 0; i < count; ++i) {
+      items.push_back(handles[slots[first + i].index].getInternal());
+    }
+    // Nobody else can link an item that only these handles refer to.
+    [[maybe_unused]] const uint32_t added =
+        addToMMContainer(*mmContainer, items);
+    XDCHECK_EQ(count, added);
+
+    for (size_t i = 0; i < count; ++i) {
+      const auto index = slots[first + i].index;
+      const auto& handle = handles[index];
+      auto& result = results[index];
+      try {
+        result.replaced = accessContainer_->insertOrReplace(*items[i]);
+      } catch (const std::exception&) {
+        removeFromMMContainer(*items[i]);
+        recordEvent(AllocatorApiEvent::INSERT_OR_REPLACE, handle->getKey(),
+                    AllocatorApiResult::FAILED, handle);
+        continue;
+      }
+
+      // Remove from LRU as well if we do have a handle of old item
+      if (result.replaced) {
+        stats_.numInsertOrReplaceReplaced.inc();
+        removeFromMMContainer(*result.replaced);
+      } else {
+        stats_.numInsertOrReplaceInserted.inc();
+      }
+
+      handle.unmarkNascent();
+      result.inserted = true;
+      recordEvent(AllocatorApiEvent::INSERT_OR_REPLACE, handle->getKey(),
+                  result.replaced ? AllocatorApiResult::REPLACED
+                                  : AllocatorApiResult::INSERTED,
+                  handle);
+    }
+    first += count;
+  }
+  return results;
+}
+
+template <typename CacheTrait>
+uint32_t CacheAllocator<CacheTrait>::addToMMContainer(
+    MMContainer& mmContainer, const std::vector<Item*>& items) {
+  if constexpr (requires {
+                  mmContainer.addBatch(items.begin(), items.end());
+                }) {
+    return mmContainer.addBatch(items.begin(), items.end());
+  } else {
+    // An MM container without a batch add: one hold per item, as before.
+    uint32_t added = 0;
+    for (auto* item : items) {
+      added += mmContainer.add(*item) ? 1 : 0;
+    }
+    return added;
+  }
 }
 
 template <typename CacheTrait>
